@@ -74,8 +74,9 @@ export const Ribbon: React.FC<RibbonProps> = ({
 
       <div className="w-5 h-px bg-zinc-800/80 my-2" />
 
-      {/* 2. Main Views (Icon only): Editor, Graph, Canvas, Tasks, AI Agent */}
+      {/* 2. Main Views (Icon only): Editor, AI Agent, My Team, Tasks, Mind Map, Canvas, Graph */}
       <div className="flex flex-col items-center gap-1">
+        {/* 1. Notas */}
         <button
           onClick={() => {
             if (currentView === 'editor' && !isMindMapActive) {
@@ -96,46 +97,21 @@ export const Ribbon: React.FC<RibbonProps> = ({
           <FileText className="w-4 h-4" />
         </button>
 
+        {/* 2. Agente Pyrite */}
         <button
-          onClick={() => onChangeView('graph')}
-          style={currentView === 'graph' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
+          onClick={onToggleAi}
+          style={isAiOpen ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
           className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
-            currentView === 'graph'
+            isAiOpen
               ? 'app-ribbon-active shadow-none'
               : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
           }`}
-          title="Grafo de Conhecimento"
+          title="Agente Pyrite"
         >
-          <Share2 className="w-4 h-4" />
+          <Bot className="w-4 h-4" />
         </button>
 
-        <button
-          onClick={() => onChangeView('canvas')}
-          style={currentView === 'canvas' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
-          className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
-            currentView === 'canvas'
-              ? 'app-ribbon-active shadow-none'
-              : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
-          }`}
-          title="Quadros de Desenho / Canvas (Excalidraw)"
-        >
-          <Palette className="w-4 h-4" />
-        </button>
-
-        <button
-          onClick={() => onChangeView('tasks')}
-          style={currentView === 'tasks' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
-          className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
-            currentView === 'tasks'
-              ? 'app-ribbon-active shadow-none'
-              : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
-          }`}
-          title="Tarefas do Workspace"
-        >
-          <CheckCircle2 className="w-4 h-4" />
-        </button>
-
-        {/* Minha Equipe (Multiagentes, Propostas & Automações) */}
+        {/* 3. Minha Equipe (Multiagentes, Propostas & Automações) */}
         <button
           onClick={() => onChangeView('agents')}
           style={currentView === 'agents' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
@@ -149,7 +125,21 @@ export const Ribbon: React.FC<RibbonProps> = ({
           <Users className="w-4 h-4" />
         </button>
 
-        {/* Mapas Mentais */}
+        {/* 4. Tarefas do Workspace */}
+        <button
+          onClick={() => onChangeView('tasks')}
+          style={currentView === 'tasks' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
+          className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
+            currentView === 'tasks'
+              ? 'app-ribbon-active shadow-none'
+              : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
+          }`}
+          title="Tarefas do Workspace"
+        >
+          <CheckCircle2 className="w-4 h-4" />
+        </button>
+
+        {/* 5. Mapas Mentais */}
         <button
           onClick={onOpenMindMap}
           style={isMindMapActive ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
@@ -163,18 +153,32 @@ export const Ribbon: React.FC<RibbonProps> = ({
           <Brain className="w-4 h-4" />
         </button>
 
-        {/* AI Agent Icon right below Canvas */}
+        {/* 6. Quadros de Desenho / Canvas */}
         <button
-          onClick={onToggleAi}
-          style={isAiOpen ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
+          onClick={() => onChangeView('canvas')}
+          style={currentView === 'canvas' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
           className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
-            isAiOpen
+            currentView === 'canvas'
               ? 'app-ribbon-active shadow-none'
               : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
           }`}
-          title="Agente Pyrite"
+          title="Quadros de Desenho / Canvas (Excalidraw)"
         >
-          <Bot className="w-4 h-4" />
+          <Palette className="w-4 h-4" />
+        </button>
+
+        {/* 7. Grafo de Conhecimento */}
+        <button
+          onClick={() => onChangeView('graph')}
+          style={currentView === 'graph' ? { backgroundColor: 'var(--accent-subtle, var(--accent-glow-subtle))', color: 'var(--accent-icon, var(--accent))' } : undefined}
+          className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all cursor-pointer ${
+            currentView === 'graph'
+              ? 'app-ribbon-active shadow-none'
+              : 'text-zinc-400 hover:text-[var(--accent-icon,var(--accent))] hover:bg-zinc-800/50'
+          }`}
+          title="Grafo de Conhecimento"
+        >
+          <Share2 className="w-4 h-4" />
         </button>
       </div>
 

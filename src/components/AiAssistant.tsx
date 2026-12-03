@@ -4597,26 +4597,19 @@ Regras estritas para \`\`\`workflow-action:
           )}
         </div>
 
-        {/* Action Buttons: Conversations Drawer Toggle, Settings Icon, Close */}
+        {/* Action Buttons: New Conversation, Settings Icon, Close */}
         <div className="flex items-center gap-0.5">
-          {/* Toggle Conversations History Drawer */}
+          {/* Start New Conversation */}
           <button
             type="button"
             onClick={() => {
-              if (onToggleConversations) {
-                onToggleConversations()
-              } else {
-                setIsLocalConversationsOpen(o => !o)
-              }
+              handleStartNewConversation()
+              setTimeout(() => inputRef.current?.focus(), 0)
             }}
-            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-              showConversationsSidebar
-                ? 'bg-[var(--accent)]/20 text-[var(--accent)] border border-[var(--accent)]/40'
-                : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/60'
-            }`}
-            title="Histórico de Conversas (ChatGPT / Gemini style)"
+            className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/60 transition-colors cursor-pointer"
+            title="Nova conversa"
           >
-            <MessageSquare className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5" />
           </button>
 
           {/* Settings Icon Only (No model name in header) */}
