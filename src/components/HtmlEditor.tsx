@@ -14,8 +14,11 @@ import {
   Monitor,
   WrapText,
   Sparkles,
-  ChevronDown
+  ChevronDown,
+  History
 } from 'lucide-react'
+import { NoteHistoryModal } from './NoteHistoryModal'
+import { getNoteVersions } from '../utils/versionHistoryStorage'
 
 interface HtmlEditorProps {
   note: Note
@@ -83,6 +86,19 @@ const DEVICE_CONFIGS: Record<DevicePreset, DeviceConfig> = {
 export const HtmlEditor: React.FC<HtmlEditorProps> = ({ note, onUpdateNote, themeMode }) => {
   const isLight = themeMode === 'light'
   const [content, setContent] = useState(note.content)
+  const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false)
+  const [versionsCount, setVersionsCount] = useState<number>(() => getNoteVersions(note.id).length)
+
+  useEffect(() => {
+    const updateVersions = () => setVersionsCount(getNoteVersions(note.id).length)
+    updateVersions()
+    const handleHistoryUpdate = (e: Event) => {
+      const custom = e as CustomEvent
+      if (!custom.detail?.noteId || custom.detail.noteId === note.id) updateVersions()
+    }
+    window.addEventListener('pyrite_history_updated', handleHistoryUpdate)
+    return () => window.removeEventListener('pyrite_history_updated', handleHistoryUpdate)
+  }, [note.id])
 
   // Persist View Mode ('preview' | 'split' | 'code')
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
@@ -517,6 +533,25 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({ note, onUpdateNote, them
             </button>
           )}
 
+          {/* Version History */}
+          <button
+            type="button"
+            onClick={() => setIsHistoryModalOpen(true)}
+            className={`relative p-1.5 rounded-md border transition-colors cursor-pointer ${
+              isLight
+                ? 'bg-zinc-50 border-zinc-200 text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+                : 'bg-[#14141a] border-[#2e2e38] text-zinc-400 hover:text-zinc-200'
+            }`}
+            title={`Histórico de Versões (${versionsCount} ${versionsCount === 1 ? 'versão salva' : 'versões salvas'})`}
+          >
+            <History className="w-3.5 h-3.5" />
+            {versionsCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-zinc-700 text-[9px] font-bold text-zinc-100 flex items-center justify-center shadow-xs border border-zinc-600/80">
+                {versionsCount > 9 ? '9+' : versionsCount}
+              </span>
+            )}
+          </button>
+
           {/* Copy HTML */}
           <button
             type="button"
@@ -753,6 +788,17 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({ note, onUpdateNote, them
           </div>
         </footer>
       )}
+
+      {/* Version History Modal */}
+      <NoteHistoryModal
+        note={{ ...note, content }}
+        isOpen={isHistoryModalOpen}
+        onClose={() => setIsHistoryModalOpen(false)}
+        onRestoreVersion={(restoredContent) => {
+          setContent(restoredContent)
+          onUpdateNote({ ...note, content: restoredContent, updatedAt: Date.now() })
+        }}
+      />
     </div>
   )
 }

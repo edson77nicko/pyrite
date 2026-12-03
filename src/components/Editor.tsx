@@ -17,11 +17,14 @@ import {
   PanelRight,
   MessageSquare,
   Palette,
-  Search
+  Search,
+  History
 } from 'lucide-react'
 import { NotionColorPicker } from './NotionColorPicker'
 import { NoteCommentsModal } from './NoteCommentsModal'
+import { NoteHistoryModal } from './NoteHistoryModal'
 import { getNoteComments } from '../utils/commentsStorage'
+import { getNoteVersions } from '../utils/versionHistoryStorage'
 import type { NoteComment } from '../types/comments'
 
 interface EditorProps {
@@ -51,11 +54,29 @@ export const Editor: React.FC<EditorProps> = ({
   const previousNoteIdRef = useRef(note.id)
   const committedTitleRef = useRef<string>(note.title)
   const [isCommentsModalOpen, setIsCommentsModalOpen] = useState(false)
+  const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false)
+  const [versionsCount, setVersionsCount] = useState<number>(() => getNoteVersions(note.id).length)
   const [isHeaderColorOpen, setIsHeaderColorOpen] = useState(false)
   const headerColorBtnRef = useRef<HTMLButtonElement>(null)
   const [openCommentsCount, setOpenCommentsCount] = useState<number>(() => {
     return getNoteComments(note.id).filter(c => !c.resolved).length
   })
+
+  // Keep version history count updated
+  useEffect(() => {
+    const updateVersions = () => {
+      setVersionsCount(getNoteVersions(note.id).length)
+    }
+    updateVersions()
+    const handleHistoryUpdate = (e: Event) => {
+      const custom = e as CustomEvent
+      if (!custom.detail?.noteId || custom.detail.noteId === note.id) {
+        updateVersions()
+      }
+    }
+    window.addEventListener('pyrite_history_updated', handleHistoryUpdate)
+    return () => window.removeEventListener('pyrite_history_updated', handleHistoryUpdate)
+  }, [note.id])
 
   // Keep open comments count updated
   useEffect(() => {
@@ -336,6 +357,25 @@ export const Editor: React.FC<EditorProps> = ({
             </div>
           )}
 
+          {/* Note Version History Button */}
+          <button
+            type="button"
+            onClick={() => setIsHistoryModalOpen(true)}
+            className={`relative p-1.5 rounded-lg border transition-all cursor-pointer ${
+              isHistoryModalOpen
+                ? 'border-zinc-700 bg-zinc-800 text-white shadow-sm'
+                : 'border-zinc-800/80 bg-zinc-900/40 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700'
+            }`}
+            title={`Histórico de Versões (${versionsCount} ${versionsCount === 1 ? 'versão salva' : 'versões salvas'})`}
+          >
+            <History className="w-3.5 h-3.5" />
+            {versionsCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-zinc-700 text-[9px] font-bold text-zinc-100 flex items-center justify-center shadow-xs border border-zinc-600/80">
+                {versionsCount > 9 ? '9+' : versionsCount}
+              </span>
+            )}
+          </button>
+
           {/* Note Comments Toggle Button */}
           <button
             type="button"
@@ -440,6 +480,22 @@ export const Editor: React.FC<EditorProps> = ({
             onSelectComment={handleSelectComment}
           />
         )}
+
+        {/* Note Version History Modal */}
+        <NoteHistoryModal
+          note={{ ...note, content }}
+          isOpen={isHistoryModalOpen}
+          onClose={() => setIsHistoryModalOpen(false)}
+          onRestoreVersion={(restoredContent) => {
+            pendingContentRef.current = null
+            if (debounceTimerRef.current) {
+              clearTimeout(debounceTimerRef.current)
+              debounceTimerRef.current = null
+            }
+            setContent(restoredContent)
+            onUpdateNote({ ...note, content: restoredContent, updatedAt: Date.now() })
+          }}
+        />
       </div>
 
       {/* 4. Bottom Footer Info Bar */}

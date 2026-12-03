@@ -14,6 +14,7 @@ import { createEmptyDrawDocument, isDrawContent, serializeDrawDocument } from '.
 import { createEmptyMindMapDocument, isMindMapContent, parseMindMapDocument, serializeMindMapDocument } from './utils/mindMapUtils'
 import { loadTasks, saveTasks, loadTaskSettings, saveTaskSettings, DEFAULT_BOARDS, DEFAULT_TASK_SETTINGS } from './utils/taskStorage'
 import { loadMultiAgentStoreSync, saveMultiAgentStore, evaluateAutomationsBackground, registerWorkflowCommitNote, registerWorkflowCommitTasks, resumeWorkflowRun } from './utils/multiAgentEngine'
+import { maybeAutoSaveNoteVersion, saveNoteVersion } from './utils/versionHistoryStorage'
 import { Ribbon } from './components/Ribbon'
 import { TabHeader } from './components/TabHeader'
 import { Sidebar } from './components/Sidebar'
@@ -1188,6 +1189,11 @@ export const App: React.FC = () => {
     const prevNote = notes.find(n => n.id === updatedNote.id) ||
       (updatedNote.filePath ? notes.find(n => n.filePath && normalizeKey(n.filePath) === normalizeKey(updatedNote.filePath)) : undefined)
 
+    // Automatic version history backup before overwriting note content
+    if (prevNote && prevNote.content !== updatedNote.content) {
+      maybeAutoSaveNoteVersion(prevNote, updatedNote.content)
+    }
+
     const titleChanged = Boolean(prevNote && prevNote.title !== updatedNote.title)
 
     const extracted = extractTags(updatedNote.content)
@@ -1359,6 +1365,7 @@ export const App: React.FC = () => {
 
   const handleInsertSnippet = (snippet: string) => {
     if (!currentNote) return
+    saveNoteVersion(currentNote, 'ai-before-edit', 'Antes de inserir conteúdo da IA')
     const appendedContent = currentNote.content ? `${currentNote.content.trimEnd()}\n\n${snippet}\n` : snippet
     handleUpdateNote({ ...currentNote, content: appendedContent })
   }
@@ -1982,6 +1989,7 @@ export const App: React.FC = () => {
                   }
                 })
               }
+              return newNote
             }}
             onUpdateNote={handleUpdateNote}
             tasks={tasks}

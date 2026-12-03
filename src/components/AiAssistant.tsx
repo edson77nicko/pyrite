@@ -22,6 +22,7 @@ import {
   updateAgentProfileWithVersion
 } from '../utils/multiAgentEngine'
 import { mindMapToMarkdownOutline, parseMindMapDocument, serializeMindMapDocument, isMindMapContent, cleanNodeTitle } from '../utils/mindMapUtils'
+import { saveNoteVersion, getNoteVersionById } from '../utils/versionHistoryStorage'
 import { MarkdownRenderer } from './MarkdownRenderer'
 import { AiSettingsModal } from './AiSettingsModal'
 import { FolderTreePicker } from './FolderTreePicker'
@@ -57,7 +58,9 @@ import {
   FilePlus,
   Play,
   Users,
-  Zap
+  Zap,
+  RotateCcw,
+  AlertTriangle
 } from 'lucide-react'
 
 export type AgentRuleMode = 'analyst' | 'editor'
@@ -70,6 +73,7 @@ export interface NotePatchItem {
 export interface NoteEditAction {
   id: string
   type: 'patch' | 'replace'
+  targetNoteId?: string
   targetTitle: string
   targetType: NoteType
   patches: NotePatchItem[]
@@ -77,6 +81,8 @@ export interface NoteEditAction {
   applied: boolean
   appliedAt?: number
   discarded?: boolean
+  undone?: boolean
+  snapshotId?: string
 }
 
 export interface ChatMessage {
@@ -219,24 +225,42 @@ export function applyPatches(
 
 export function parseNoteEditActions(
   text: string,
-  targetTitle: string,
-  targetType: NoteType = 'note'
+  defaultTargetTitle: string,
+  defaultTargetType: NoteType = 'note',
+  defaultTargetNoteId?: string
 ): {
   displayText: string
   patchAction: NoteEditAction | null
+  explicitTargetTitle?: string
 } {
   if (!text) return { displayText: '', patchAction: null }
 
   let patchAction: NoteEditAction | null = null
+  let explicitTargetTitle: string | undefined = undefined
   let cleanText = text
 
-  // 1. Check for <<<PATCH_NOTE>>> with SEARCH / REPLACE
-  const patchRegex = /<<<(?:PATCH_NOTE|patch_note)>>>([\s\S]*?)(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/i
+  // Helper to extract optional "Alvo: Nome da Nota" or "Target: Nome da Nota" from first line of block
+  const extractLeadingTargetLine = (body: string): { target?: string; rest: string } => {
+    const match = body.match(/^\s*(?:Alvo|Target|Nota|Arquivo)\s*:\s*([^\n]+)\n([\s\S]*)$/i)
+    if (match && match[1]) {
+      const cleaned = match[1].replace(/^["'`\[\]]+|["'`\[\]]+$/g, '').trim()
+      if (cleaned) {
+        return { target: cleaned, rest: match[2] }
+      }
+    }
+    return { rest: body }
+  }
+
+  // 1. Check for <<<PATCH_NOTE>>> (with optional target="...") with SEARCH / REPLACE
+  const patchRegex = /<<<(?:PATCH_NOTE|patch_note)(?:\s+target=["']([^"']+)["'])?>>>([\s\S]*?)(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/i
   const patchChunkRegex = /<<<<<<< SEARCH\s*\n?([\s\S]*?)\n?=======\s*\n?([\s\S]*?)\n?>>>>>>>/g
 
   const patchMatch = text.match(patchRegex)
-  if (patchMatch && patchMatch[1]) {
-    const rawChunks = patchMatch[1]
+  if (patchMatch && patchMatch[2]) {
+    const attrTarget = patchMatch[1]?.trim()
+    const { target: lineTarget, rest: rawChunks } = extractLeadingTargetLine(patchMatch[2])
+    explicitTargetTitle = attrTarget || lineTarget || undefined
+
     const patches: NotePatchItem[] = []
     let chunk
     while ((chunk = patchChunkRegex.exec(rawChunks)) !== null) {
@@ -252,38 +276,46 @@ export function parseNoteEditActions(
       patchAction = {
         id: `edit_${Date.now()}`,
         type: 'patch',
-        targetTitle,
-        targetType,
+        targetNoteId: explicitTargetTitle ? undefined : defaultTargetNoteId,
+        targetTitle: explicitTargetTitle || defaultTargetTitle,
+        targetType: defaultTargetType,
         patches,
         applied: false
       }
     }
   }
 
-  // 2. Check for <<<REPLACE_NOTE>>>
+  // 2. Check for <<<REPLACE_NOTE>>> (with optional target="...")
   if (!patchAction) {
-    const replaceRegex = /<<<(?:REPLACE_NOTE|replace_note)>>>([\s\S]*?)(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/i
+    const replaceRegex = /<<<(?:REPLACE_NOTE|replace_note)(?:\s+target=["']([^"']+)["'])?>>>([\s\S]*?)(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/i
     const replaceMatch = text.match(replaceRegex)
-    if (replaceMatch && replaceMatch[1] && replaceMatch[1].trim()) {
-      patchAction = {
-        id: `edit_${Date.now()}`,
-        type: 'replace',
-        targetTitle,
-        targetType,
-        patches: [],
-        replaceContent: replaceMatch[1].trim(),
-        applied: false
+    if (replaceMatch && replaceMatch[2] && replaceMatch[2].trim()) {
+      const attrTarget = replaceMatch[1]?.trim()
+      const { target: lineTarget, rest: cleanedBody } = extractLeadingTargetLine(replaceMatch[2])
+      explicitTargetTitle = attrTarget || lineTarget || undefined
+
+      if (cleanedBody.trim()) {
+        patchAction = {
+          id: `edit_${Date.now()}`,
+          type: 'replace',
+          targetNoteId: explicitTargetTitle ? undefined : defaultTargetNoteId,
+          targetTitle: explicitTargetTitle || defaultTargetTitle,
+          targetType: defaultTargetType,
+          patches: [],
+          replaceContent: cleanedBody.trim(),
+          applied: false
+        }
       }
     }
   }
 
   // Strip delimiters from displayed text
   cleanText = cleanText
-    .replace(/<<<(?:PATCH_NOTE|patch_note)>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
-    .replace(/<<<(?:REPLACE_NOTE|replace_note)>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
+    .replace(/<<<(?:PATCH_NOTE|patch_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
+    .replace(/<<<(?:REPLACE_NOTE|replace_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
     .trim()
 
-  return { displayText: cleanText, patchAction }
+  return { displayText: cleanText, patchAction, explicitTargetTitle }
 }
 
 export interface ParsedTaskAction {
@@ -695,8 +727,8 @@ export function parseMasterActions(text: string): {
     .replace(/```run[-_]action\s*[\s\S]*?(?:\s*```|$)/gi, '')
     .replace(/\[MEM[ÓO]RIA:\s*[^\]]+?\]/gi, '')
     .replace(/\[CONSULTAR:\s*[^|\]]+?\s*\|\s*[^\]]+?\]/gi, '')
-    .replace(/<<<(?:PATCH_NOTE|patch_note)>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
-    .replace(/<<<(?:REPLACE_NOTE|replace_note)>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
+    .replace(/<<<(?:PATCH_NOTE|patch_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
+    .replace(/<<<(?:REPLACE_NOTE|replace_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
 
   for (const rawBlock of consumedGenericJsonBlocks) {
     displayText = displayText.replace(rawBlock, '')
@@ -751,22 +783,41 @@ export const CollapsibleThought: React.FC<{ thought: string }> = ({ thought }) =
 
 export const DiffProposalCard: React.FC<{
   edit: NoteEditAction
+  allNotes?: Note[]
+  referenceNoteIds?: string[]
   onApply: () => void
   onDiscard: () => void
-}> = ({ edit, onApply, onDiscard }) => {
+  onUndo?: () => void
+  onChangeTarget?: (note: Note) => void
+}> = ({ edit, allNotes = [], referenceNoteIds = [], onApply, onDiscard, onUndo, onChangeTarget }) => {
   const [isExpanded, setIsExpanded] = useState(true)
+  const [isPickingTarget, setIsPickingTarget] = useState(false)
+
+  const isTargetReference = Boolean(edit.targetNoteId && referenceNoteIds.includes(edit.targetNoteId))
 
   return (
     <div className="mt-2 rounded-xl border border-zinc-800/90 bg-[#121319] overflow-hidden text-xs shadow-md">
       {/* Header Bar */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 bg-zinc-900/70 border-b border-zinc-800/80">
+      <div className="flex items-center justify-between px-3.5 py-2.5 bg-zinc-900/70 border-b border-zinc-800/80 gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-5 h-5 rounded-md bg-[var(--accent)]/15 text-[var(--accent)] flex items-center justify-center shrink-0">
             <Pencil className="w-3 h-3" />
           </div>
           <div className="min-w-0">
-            <div className="font-semibold text-zinc-200 text-xs truncate">
-              Sugestão de Edição em "{edit.targetTitle}"
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-semibold text-zinc-200 text-xs truncate">
+                Edição em "{edit.targetTitle}"
+              </span>
+              {!edit.applied && !edit.discarded && onChangeTarget && allNotes.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setIsPickingTarget(v => !v)}
+                  className="text-[10px] text-zinc-400 hover:text-[var(--accent)] underline decoration-dotted cursor-pointer shrink-0"
+                  title="Trocar a nota onde esta alteração será aplicada"
+                >
+                  trocar alvo
+                </button>
+              )}
             </div>
             <div className="text-[10px] text-zinc-500 font-mono">
               {edit.type === 'patch'
@@ -776,11 +827,29 @@ export const DiffProposalCard: React.FC<{
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 ml-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           {edit.applied ? (
-            <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
-              <Check className="w-3 h-3 stroke-[2.5]" />
-              <span>Aplicado na nota</span>
+            <>
+              <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+                <Check className="w-3 h-3 stroke-[2.5]" />
+                <span>Aplicado</span>
+              </span>
+              {edit.snapshotId && onUndo && (
+                <button
+                  type="button"
+                  onClick={onUndo}
+                  className="flex items-center gap-1 text-[10px] font-medium text-amber-300 hover:text-amber-200 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
+                  title="Desfazer esta alteração e restaurar o conteúdo anterior da nota"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Desfazer</span>
+                </button>
+              )}
+            </>
+          ) : edit.undone ? (
+            <span className="flex items-center gap-1 text-[10px] font-medium text-sky-300 bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 rounded-full">
+              <RotateCcw className="w-2.5 h-2.5" />
+              <span>Desfeito</span>
             </span>
           ) : edit.discarded ? (
             <span className="text-[10px] font-medium text-zinc-500 bg-zinc-800/60 px-2 py-0.5 rounded-full">
@@ -788,7 +857,7 @@ export const DiffProposalCard: React.FC<{
             </span>
           ) : (
             <span className="text-[10px] font-medium text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full">
-              Pendente de Aprovação
+              Pendente
             </span>
           )}
 
@@ -802,6 +871,49 @@ export const DiffProposalCard: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Optional Target Note Selector */}
+      {isPickingTarget && !edit.applied && !edit.discarded && onChangeTarget && (
+        <div className="px-3.5 py-2 bg-zinc-950/90 border-b border-zinc-800/80 space-y-1.5">
+          <div className="text-[10px] font-medium text-zinc-400">
+            Selecione a nota de destino para aplicar esta edição:
+          </div>
+          <div className="max-h-36 overflow-y-auto space-y-0.5 custom-chat-scrollbar">
+            {allNotes
+              .filter(n => n.type !== 'draw')
+              .slice(0, 40)
+              .map(n => {
+                const isSelected = edit.targetNoteId ? n.id === edit.targetNoteId : n.title === edit.targetTitle
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeTarget(n)
+                      setIsPickingTarget(false)
+                    }}
+                    className={`w-full text-left px-2 py-1 rounded-md text-[11px] flex items-center justify-between transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-[var(--accent)]/15 text-[var(--accent)] font-medium'
+                        : 'text-zinc-300 hover:bg-zinc-800/80'
+                    }`}
+                  >
+                    <span className="truncate">{n.title}</span>
+                    <span className="text-[9px] text-zinc-500 ml-2 shrink-0">{n.folder || 'Início'}</span>
+                  </button>
+                )
+              })}
+          </div>
+        </div>
+      )}
+
+      {/* Safety warning if target appears to be a reference note */}
+      {isTargetReference && !edit.applied && !edit.discarded && (
+        <div className="px-3.5 py-1.5 bg-amber-500/10 border-b border-amber-500/20 flex items-center gap-1.5 text-[10px] text-amber-300">
+          <AlertTriangle className="w-3 h-3 shrink-0" />
+          <span>Atenção: esta nota está vinculada como referência (@). Confirme o destino antes de aplicar.</span>
+        </div>
+      )}
 
       {/* Diff Preview Body */}
       {isExpanded && (
@@ -1333,6 +1445,8 @@ export interface AgentConversation {
   ruleMode?: string
   messages: ChatMessage[]
   linkedBoardId?: string
+  workingNoteId?: string
+  workingNoteTitle?: string
 }
 
 interface AiAssistantProps {
@@ -1342,7 +1456,7 @@ interface AiAssistantProps {
   onConnectNote: (targetTitle: string) => void
   onAddTag: (tag: string) => void
   onInsertSnippet?: (snippet: string) => void
-  onCreateNote?: (folder?: string, initialTitle?: string, initialContent?: string, type?: NoteType) => void
+  onCreateNote?: (folder?: string, initialTitle?: string, initialContent?: string, type?: NoteType) => Note | void
   onUpdateNote?: (note: Note) => void
   tasks?: TaskItem[]
   taskSettings?: TaskSettings
@@ -1943,6 +2057,30 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     )
   }
 
+  const handleSetWorkingNote = (noteId: string | undefined, noteTitle?: string) => {
+    setConversations(prev =>
+      prev.map(c => (c.id === activeConversationId
+        ? { ...c, workingNoteId: noteId, workingNoteTitle: noteTitle, updatedAt: Date.now() }
+        : c))
+    )
+  }
+
+  // Note created or actively worked on in this conversation (takes precedence over reference notes opened on screen)
+  const workingNote = useMemo(() => {
+    if (!activeConversation?.workingNoteId && !activeConversation?.workingNoteTitle) return null
+    if (activeConversation.workingNoteId) {
+      const byId = allNotes.find(n => n.id === activeConversation.workingNoteId)
+      if (byId) return byId
+    }
+    if (activeConversation.workingNoteTitle) {
+      const byTitle = allNotes.find(n => n.title.toLowerCase() === activeConversation.workingNoteTitle!.toLowerCase())
+      if (byTitle) return byTitle
+    }
+    return null
+  }, [activeConversation?.workingNoteId, activeConversation?.workingNoteTitle, allNotes])
+
+  const primaryEditableNote = workingNote || effectiveNote
+
   const effectiveBoardId = activeConversation?.linkedBoardId || activeBoardId || 'default'
   const currentLinkedBoard = useMemo(() => {
     return taskBoards.find(b => b.id === effectiveBoardId)
@@ -2312,14 +2450,24 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     inputRef.current?.focus()
   }
 
-  // Handler to apply proposed edit from DiffProposalCard
+  // Resolve target note accurately by ID first, then exact title, then workingNote, then effectiveNote
+  const resolveEditTargetNote = (edit: NoteEditAction): Note => {
+    if (edit.targetNoteId) {
+      const byId = allNotes.find(n => n.id === edit.targetNoteId)
+      if (byId) return byId
+    }
+    if (edit.targetTitle) {
+      const byTitle = allNotes.find(n => n.title.toLowerCase() === edit.targetTitle.toLowerCase())
+      if (byTitle) return byTitle
+    }
+    return primaryEditableNote
+  }
+
+  // Handler to apply proposed edit from DiffProposalCard (always snapshots version history first!)
   const handleApplyProposedEdit = (messageId: string, edit: NoteEditAction) => {
     if (!onUpdateNote) return
 
-    const target = (effectiveNote.title === edit.targetTitle)
-      ? effectiveNote
-      : allNotes.find(n => n.title === edit.targetTitle) || effectiveNote
-
+    const target = resolveEditTargetNote(edit)
     let newContent = target.content
 
     if (edit.type === 'patch') {
@@ -2338,10 +2486,64 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
       ? serializeMindMapDocument(parseMindMapDocument(newContent, target.title))
       : newContent
 
+    // Save snapshot BEFORE applying AI edit so user can always undo or restore from History!
+    const snapshot = saveNoteVersion(
+      target,
+      edit.type === 'replace' ? 'ai-before-replace' : 'ai-before-edit',
+      edit.type === 'replace' ? 'Antes de substituição da IA' : 'Antes de edição cirúrgica da IA'
+    )
+
     onUpdateNote({
       ...target,
       content: finalContent,
       type: isHtml ? 'html' : isMind ? 'mindmap' : target.type,
+      updatedAt: Date.now()
+    })
+
+    // Remember this note as the working note of the conversation
+    handleSetWorkingNote(target.id, target.title)
+
+    setMessages(prev => prev.map(m => {
+      if (m.id === messageId && m.proposedEdit) {
+        return {
+          ...m,
+          proposedEdit: {
+            ...m.proposedEdit,
+            targetNoteId: target.id,
+            targetTitle: target.title,
+            applied: true,
+            appliedAt: Date.now(),
+            discarded: false,
+            undone: false,
+            snapshotId: snapshot?.id
+          }
+        }
+      }
+      return m
+    }))
+
+    const label = isHtml ? 'Arquivo HTML' : isMind ? 'Mapa Mental' : 'Nota'
+    setToastNotice(`✨ ${label} "${target.title}" atualizado! (Backup salvo no Histórico)`)
+    setTimeout(() => setToastNotice(null), 4000)
+  }
+
+  // Handler to undo an applied AI edit in 1 click using its saved snapshot
+  const handleUndoProposedEdit = (messageId: string, edit: NoteEditAction) => {
+    if (!onUpdateNote || !edit.snapshotId) return
+    const target = resolveEditTargetNote(edit)
+    const snapshot = getNoteVersionById(target.id, edit.snapshotId)
+    if (!snapshot) {
+      setToastNotice(`⚠️ Não foi possível localizar o backup para "${target.title}".`)
+      setTimeout(() => setToastNotice(null), 4000)
+      return
+    }
+
+    // Save current version before undoing too
+    saveNoteVersion(target, 'before-restore', 'Antes de desfazer edição da IA')
+
+    onUpdateNote({
+      ...target,
+      content: snapshot.content,
       updatedAt: Date.now()
     })
 
@@ -2351,17 +2553,35 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
           ...m,
           proposedEdit: {
             ...m.proposedEdit,
-            applied: true,
-            discarded: false
+            applied: false,
+            undone: true
           }
         }
       }
       return m
     }))
 
-    const label = isHtml ? 'Arquivo HTML' : isMind ? 'Mapa Mental' : 'Nota'
-    setToastNotice(`✨ ${label} "${target.title}" atualizado com sucesso!`)
-    setTimeout(() => setToastNotice(null), 4000)
+    setToastNotice(`↩️ Alteração desfeita! "${target.title}" restaurada para a versão anterior.`)
+    setTimeout(() => setToastNotice(null), 4500)
+  }
+
+  // Handler to switch the target note of a pending proposal before applying
+  const handleChangeProposedEditTarget = (messageId: string, note: Note) => {
+    setMessages(prev => prev.map(m => {
+      if (m.id === messageId && m.proposedEdit) {
+        return {
+          ...m,
+          proposedEdit: {
+            ...m.proposedEdit,
+            targetNoteId: note.id,
+            targetTitle: note.title,
+            targetType: note.type || 'note'
+          }
+        }
+      }
+      return m
+    }))
+    handleSetWorkingNote(note.id, note.title)
   }
 
   // Handler to discard proposed edit
@@ -2412,25 +2632,31 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
       try {
         let contextBlock = ''
 
-        // 1. Current Note Context (if enabled)
-        if (isNoteContextActive && effectiveNote) {
-          if (effectiveNote.type === 'mindmap' || isMindMapContent(effectiveNote.content)) {
-            const mindMapDoc = parseMindMapDocument(effectiveNote.content, effectiveNote.title)
+        // 1. Primary Working Note Context (note created/worked on in this conversation, or currently active note)
+        const targetNoteForContext = primaryEditableNote
+        const hasDistinctScreenNote = Boolean(workingNote && effectiveNote && workingNote.id !== effectiveNote.id)
+
+        if (isNoteContextActive && targetNoteForContext) {
+          const roleHeader = workingNote
+            ? '🎯 NOTA DE TRABALHO DESTA CONVERSA (CRIADA/EDITADA POR VOCÊ — ALVO PRINCIPAL DE EDIÇÃO)'
+            : '🎯 NOTA ATIVA PRINCIPAL EM CONTEXTO (ALVO PRINCIPAL DE EDIÇÃO)'
+
+          if (targetNoteForContext.type === 'mindmap' || isMindMapContent(targetNoteForContext.content)) {
+            const mindMapDoc = parseMindMapDocument(targetNoteForContext.content, targetNoteForContext.title)
             const outline = mindMapToMarkdownOutline(mindMapDoc)
-            contextBlock += `\n### NOTA ATIVA PRINCIPAL EM CONTEXTO (MAPA MENTAL INTERATIVO):
-Título: "${effectiveNote.title}"
-Pasta: ${effectiveNote.folder || 'Início'}
-Tags: ${effectiveNote.tags?.join(', ') || 'mindmap'}
+            contextBlock += `\n### ${roleHeader} (MAPA MENTAL INTERATIVO):
+Título: "${targetNoteForContext.title}"
+Pasta: ${targetNoteForContext.folder || 'Início'}
+Tags: ${targetNoteForContext.tags?.join(', ') || 'mindmap'}
 Tipo: Mapa Mental (Mind Map)
 Estrutura Atual do Mapa em Formato Hierárquico:
 ---
 ${outline}
 ---
 🚨 INSTRUÇÃO OBRIGATÓRIA PARA EDIÇÃO DESTE MAPA MENTAL:
-- O usuário está com este mapa mental aberto na tela.
-- Quando ele solicitar para adicionar tópicos, criar etapas, novos ramos, organizar ou expandir este mapa, você DEVE gerar a versão completa atualizada dentro do bloco:
-  <<<REPLACE_NOTE>>>
-  # ${cleanNodeTitle(effectiveNote.title)}
+- Quando o usuário solicitar para adicionar tópicos, criar etapas, novos ramos, organizar ou expandir este mapa, você DEVE gerar a versão completa atualizada dentro do bloco:
+  <<<REPLACE_NOTE target="${targetNoteForContext.title}">>>
+  # ${cleanNodeTitle(targetNoteForContext.title)}
   ## 1ª Etapa (Ramo Principal)
     - 2ª Etapa (Subtópico)
       - 3ª Etapa (Detalhe/Ação)
@@ -2445,22 +2671,22 @@ ${outline}
   * NUNCA misture traço com hashtag (ex: NUNCA faça '- ### Título' ou '* ### Título'). Se usar traço, escreva texto limpo: '- Título'.
   * NUNCA use asteriscos para definir etapas (ex: NUNCA faça '** Etapa' ou '*** Detalhe') e NUNCA use negrito ('**Título**').
   * Mantenha o '# Tópico Central' e a estrutura que o usuário já tinha, anexando as novas etapas nos ramos corretos.\n`
-          } else if (effectiveNote.type === 'html' || effectiveNote.filePath?.endsWith('.html') || effectiveNote.filePath?.endsWith('.htm')) {
-            contextBlock += `\n### ARQUIVO HTML ATIVO EM CONTEXTO (DOCUMENTO WEB INTERATIVO):
-Título: "${effectiveNote.title}"
-Arquivo: ${effectiveNote.filePath || `${effectiveNote.title}.html`}
-Pasta: ${effectiveNote.folder || 'Início'}
-Tags: ${effectiveNote.tags?.join(', ') || 'html, web'}
+          } else if (targetNoteForContext.type === 'html' || targetNoteForContext.filePath?.endsWith('.html') || targetNoteForContext.filePath?.endsWith('.htm')) {
+            contextBlock += `\n### ${roleHeader} (DOCUMENTO WEB INTERATIVO):
+Título: "${targetNoteForContext.title}"
+Arquivo: ${targetNoteForContext.filePath || `${targetNoteForContext.title}.html`}
+Pasta: ${targetNoteForContext.folder || 'Início'}
+Tags: ${targetNoteForContext.tags?.join(', ') || 'html, web'}
 Tipo: Documento HTML5 (Renderizado em tempo real no app)
 Código-Fonte Atual:
 ---
-${effectiveNote.content || '<!-- Documento HTML vazio -->'}
+${targetNoteForContext.content || '<!-- Documento HTML vazio -->'}
 ---
 🚨 REGRAS DE OURO PARA EDIÇÃO DESTE ARQUIVO HTML:
-1. O usuário está com este arquivo HTML aberto na tela do Pyrite com editor Monaco e visualização ao vivo ao lado do chat.
+1. O alvo principal das edições desta conversa é "${targetNoteForContext.title}".
 2. PREFIRA SEMPRE EDIÇÃO CIRÚRGICA <<<PATCH_NOTE>>> (economiza tokens e edita apenas onde necessário):
    Para alterar textos, tags, botões, classes Tailwind, CSS, funções JS ou adicionar trechos pontuais, use:
-   <<<PATCH_NOTE>>>
+   <<<PATCH_NOTE target="${targetNoteForContext.title}">>>
    <<<<<<< SEARCH
    trecho exato do código HTML existente
    =======
@@ -2469,7 +2695,7 @@ ${effectiveNote.content || '<!-- Documento HTML vazio -->'}
    <<<END_PATCH_NOTE>>>
    Você pode incluir múltiplos blocos SEARCH / REPLACE dentro do mesmo <<<PATCH_NOTE>>> para editar diferentes partes.
 3. Se o usuário pedir para reescrever toda a página do zero, criar um layout totalmente novo ou reestruturar o documento inteiro, use o código completo dentro do bloco:
-   <<<REPLACE_NOTE>>>
+   <<<REPLACE_NOTE target="${targetNoteForContext.title}">>>
    <!DOCTYPE html>
    <html lang="pt-BR">
    ... (código HTML completo)
@@ -2481,19 +2707,20 @@ ${effectiveNote.content || '<!-- Documento HTML vazio -->'}
    - Suas explicações amigáveis sobre o que você alterou devem ficar SEMPRE FORA dos blocos, no chat.
 5. O Pyrite detectará as alterações, salvará o arquivo e atualizará a visualização em tempo real!\n`
           } else {
-            contextBlock += `\n### NOTA ATIVA PRINCIPAL EM CONTEXTO:
-Título: "${effectiveNote.title}"
-Pasta: ${effectiveNote.folder || 'Início'}
-Tags: ${effectiveNote.tags?.join(', ') || 'nenhuma'}
+            contextBlock += `\n### ${roleHeader}:
+Título: "${targetNoteForContext.title}"
+Pasta: ${targetNoteForContext.folder || 'Início'}
+Tags: ${targetNoteForContext.tags?.join(', ') || 'nenhuma'}
 Conteúdo da nota:
 ---
-${effectiveNote.content || '(nota vazia)'}
+${targetNoteForContext.content || '(nota vazia)'}
 ---
 🚨 INSTRUÇÕES MANDATÓRIAS PARA ALTERAR, EDITAR OU INSERIR CONTEÚDO NESTA NOTA:
 1. NUNCA jogue o texto modificado nem reescreva a nota toda solta no chat!
-2. Para alterações pontuais, correções, acréscimos de tópicos, mudanças de parágrafo ou inserções cirúrgicas:
+2. SEMPRE aplique melhorias e edições na NOTA DE TRABALHO ("${targetNoteForContext.title}"), e NUNCA sobrescreva notas de referência/contexto salvo se o usuário pedir explicitamente pelo nome delas.
+3. Para alterações pontuais, correções, acréscimos de tópicos, mudanças de parágrafo ou inserções cirúrgicas:
    USE O BLOCO CIRÚRGICO <<<PATCH_NOTE>>> com SEARCH / REPLACE:
-   <<<PATCH_NOTE>>>
+   <<<PATCH_NOTE target="${targetNoteForContext.title}">>>
    <<<<<<< SEARCH
    trecho exato do texto da nota que será modificado
    =======
@@ -2501,20 +2728,32 @@ ${effectiveNote.content || '(nota vazia)'}
    >>>>>>>
    <<<END_PATCH_NOTE>>>
    O trecho SEARCH DEVE corresponder exatamente a um trecho existente no conteúdo da nota.
-3. Se for uma reformulação completa ou se o usuário pedir para reescrever toda a nota do zero:
+4. Se for uma reformulação completa ou se o usuário pedir para reescrever toda a nota do zero:
    USE O BLOCO:
-   <<<REPLACE_NOTE>>>
+   <<<REPLACE_NOTE target="${targetNoteForContext.title}">>>
    (todo o conteúdo novo da nota)
    <<<END_REPLACE_NOTE>>>
-4. O Pyrite apresentará a alteração para aprovação do usuário com pré-visualização de diferenças (Diff) ou aplicará diretamente conforme as permissões configuradas. No chat, dê apenas uma breve explicação cordial do que você ajustou.\n`
+5. O Pyrite apresentará a alteração para aprovação do usuário com pré-visualização de diferenças (Diff) ou aplicará diretamente conforme as permissões configuradas. No chat, dê apenas uma breve explicação cordial do que você ajustou.\n`
+          }
+
+          // If the user is currently viewing a different note on screen while working on a created note, include it clearly as READ-ONLY reference material
+          if (hasDistinctScreenNote && effectiveNote) {
+            contextBlock += `\n### 📖 NOTA ABERTA NA TELA (MATERIAL DE REFERÊNCIA / CONTEXTO — SOMENTE LEITURA):
+⚠️ ATENÇÃO: Esta nota está aberta apenas como material de consulta/referência. NÃO sobrescreva esta nota ao melhorar "${targetNoteForContext.title}", a menos que o usuário peça explicitamente para editar "${effectiveNote.title}".
+Título: "${effectiveNote.title}"
+Pasta: ${effectiveNote.folder || 'Início'}
+Conteúdo de referência:
+---
+${(effectiveNote.content || '').slice(0, 6000)}
+---\n`
           }
         }
 
-        // 2. Extra Tagged Notes via `@`
+        // 2. Extra Tagged Notes via `@` (STRICTLY READ-ONLY REFERENCE MATERIAL)
         if (extraContextNotes.length > 0) {
-          contextBlock += `\n### NOTAS ADICIONAIS VINCULADAS COMO CONTEXTO (@):\n`
+          contextBlock += `\n### 📖 MATERIAL DE CONTEXTO / REFERÊNCIA (@) — SOMENTE LEITURA (NUNCA SOBRESCREVER COMO ALVO PADRÃO):\n`
           for (const en of extraContextNotes) {
-            contextBlock += `\n--- NOTA CONTEXTUAL: [[${en.title}]] (Pasta: ${en.folder || 'Início'})\n${en.content.slice(0, 4000)}\n`
+            contextBlock += `\n--- MATERIAL DE REFERÊNCIA: [[${en.title}]] (Pasta: ${en.folder || 'Início'})\n${en.content.slice(0, 4000)}\n`
           }
           contextBlock += `\n---\n`
         }
@@ -3114,14 +3353,33 @@ Regras estritas para \`\`\`workflow-action:
           let activeProposedEdit: NoteEditAction | undefined = undefined
 
           if (onUpdateNote) {
-            const { displayText: parsedCleanText, patchAction } = parseNoteEditActions(
+            const defaultTarget = primaryEditableNote
+            const { displayText: parsedCleanText, patchAction, explicitTargetTitle } = parseNoteEditActions(
               responseText,
-              effectiveNote.title,
-              effectiveNote.type
+              defaultTarget.title,
+              defaultTarget.type,
+              defaultTarget.id
             )
 
+            // Resolve the exact target note: explicit target > workingNote > effectiveNote
+            let resolvedTargetNote: Note = defaultTarget
+            if (explicitTargetTitle) {
+              const matchedExplicit = allNotes.find(
+                n => n.title.toLowerCase() === explicitTargetTitle.toLowerCase()
+              )
+              if (matchedExplicit) {
+                resolvedTargetNote = matchedExplicit
+              }
+            }
+
             let resolvedEdit = patchAction
-            const isTargetHtml = effectiveNote.type === 'html' || effectiveNote.filePath?.endsWith('.html') || effectiveNote.filePath?.endsWith('.htm') || effectiveNote.title.toLowerCase().endsWith('.html')
+            if (resolvedEdit) {
+              resolvedEdit.targetNoteId = resolvedTargetNote.id
+              resolvedEdit.targetTitle = resolvedTargetNote.title
+              resolvedEdit.targetType = resolvedTargetNote.type || 'note'
+            }
+
+            const isTargetHtml = resolvedTargetNote.type === 'html' || resolvedTargetNote.filePath?.endsWith('.html') || resolvedTargetNote.filePath?.endsWith('.htm') || resolvedTargetNote.title.toLowerCase().endsWith('.html')
 
             // Fallback for HTML documents if delimiters were omitted by the model:
             if (!resolvedEdit && isTargetHtml) {
@@ -3133,7 +3391,8 @@ Regras estritas para \`\`\`workflow-action:
                 resolvedEdit = {
                   id: `edit_${Date.now()}`,
                   type: 'replace',
-                  targetTitle: effectiveNote.title,
+                  targetNoteId: resolvedTargetNote.id,
+                  targetTitle: resolvedTargetNote.title,
                   targetType: 'html',
                   patches: [],
                   replaceContent: htmlCodeBlockMatch[1].trim(),
@@ -3145,38 +3404,48 @@ Regras estritas para \`\`\`workflow-action:
 
             if (resolvedEdit) {
               if (autoApplyEdits) {
-                // Direct Autonomous Apply Mode
-                let updatedContent = effectiveNote.content
+                // Direct Autonomous Apply Mode — ALWAYS save a version snapshot before mutating!
+                let updatedContent = resolvedTargetNote.content
                 if (resolvedEdit.type === 'patch') {
-                  const patchRes = applyPatches(effectiveNote.content, resolvedEdit.patches)
+                  const patchRes = applyPatches(resolvedTargetNote.content, resolvedEdit.patches)
                   updatedContent = patchRes.newContent
                 } else if (resolvedEdit.type === 'replace' && resolvedEdit.replaceContent !== undefined) {
                   updatedContent = resolvedEdit.replaceContent
                 }
 
                 const isHtml = isTargetHtml || /<!DOCTYPE\s+html|<html/i.test(updatedContent)
-                const isMind = !isHtml && (effectiveNote.type === 'mindmap' || isMindMapContent(effectiveNote.content) || isMindMapContent(updatedContent))
-                const baseDoc = (!isHtml && (effectiveNote.type === 'mindmap' || isMindMapContent(effectiveNote.content)))
-                  ? parseMindMapDocument(effectiveNote.content, effectiveNote.title)
+                const isMind = !isHtml && (resolvedTargetNote.type === 'mindmap' || isMindMapContent(resolvedTargetNote.content) || isMindMapContent(updatedContent))
+                const baseDoc = (!isHtml && (resolvedTargetNote.type === 'mindmap' || isMindMapContent(resolvedTargetNote.content)))
+                  ? parseMindMapDocument(resolvedTargetNote.content, resolvedTargetNote.title)
                   : undefined
 
                 const finalContent = isHtml
                   ? sanitizeHtmlContent(updatedContent)
                   : isMind
-                  ? serializeMindMapDocument(parseMindMapDocument(updatedContent, effectiveNote.title, baseDoc))
+                  ? serializeMindMapDocument(parseMindMapDocument(updatedContent, resolvedTargetNote.title, baseDoc))
                   : updatedContent
 
+                const snapshot = saveNoteVersion(
+                  resolvedTargetNote,
+                  resolvedEdit.type === 'replace' ? 'ai-before-replace' : 'ai-before-edit',
+                  resolvedEdit.type === 'replace' ? 'Antes de substituição automática da IA' : 'Antes de edição cirúrgica automática da IA'
+                )
+
                 onUpdateNote({
-                  ...effectiveNote,
+                  ...resolvedTargetNote,
                   content: finalContent,
-                  type: isHtml ? 'html' : isMind ? 'mindmap' : effectiveNote.type,
+                  type: isHtml ? 'html' : isMind ? 'mindmap' : resolvedTargetNote.type,
                   updatedAt: Date.now()
                 })
 
+                handleSetWorkingNote(resolvedTargetNote.id, resolvedTargetNote.title)
+
                 resolvedEdit.applied = true
+                resolvedEdit.appliedAt = Date.now()
+                resolvedEdit.snapshotId = snapshot?.id
                 activeProposedEdit = resolvedEdit
                 const label = isHtml ? 'Arquivo HTML' : isMind ? 'Mapa Mental' : 'Nota'
-                setToastNotice(`✨ ${label} "${effectiveNote.title}" atualizado pelo Agente!`)
+                setToastNotice(`✨ ${label} "${resolvedTargetNote.title}" atualizado pelo Agente! (Backup salvo no Histórico)`)
                 setTimeout(() => setToastNotice(null), 4000)
               } else {
                 // Draft / Suggestion Proposal Mode (Default - requests permission)
@@ -3280,7 +3549,12 @@ Regras estritas para \`\`\`workflow-action:
                 ? serializeMindMapDocument(parseMindMapDocument(content, title))
                 : content
 
-              onCreateNote(folder, title, finalContent, isHtml ? 'html' : isMind ? 'mindmap' : 'note')
+              const createdNote = onCreateNote(folder, title, finalContent, isHtml ? 'html' : isMind ? 'mindmap' : 'note')
+              if (createdNote && createdNote.id) {
+                handleSetWorkingNote(createdNote.id, createdNote.title)
+              } else {
+                handleSetWorkingNote(undefined, title)
+              }
               const label = isHtml ? 'Arquivo HTML' : isMind ? 'Mapa Mental' : 'Nota'
               setToastNotice(`✨ ${label} "${title}" criada com sucesso!`)
               setTimeout(() => setToastNotice(null), 4000)
@@ -4649,8 +4923,12 @@ Regras estritas para \`\`\`workflow-action:
                             {m.proposedEdit && (
                               <DiffProposalCard
                                 edit={m.proposedEdit}
+                                allNotes={allNotes}
+                                referenceNoteIds={extraContextNotes.map(n => n.id)}
                                 onApply={() => handleApplyProposedEdit(m.id, m.proposedEdit!)}
                                 onDiscard={() => handleDiscardProposedEdit(m.id)}
+                                onUndo={() => handleUndoProposedEdit(m.id, m.proposedEdit!)}
+                                onChangeTarget={(note) => handleChangeProposedEditTarget(m.id, note)}
                               />
                             )}
                           </>

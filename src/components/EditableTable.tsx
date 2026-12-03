@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Plus,
@@ -241,6 +241,25 @@ export function EditableTable({
     return 'transparent'
   }
 
+  // Auto-size active cell textarea to match its full text height without collapsing or scrolling
+  const autoResizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) return
+    el.style.height = 'auto'
+    const nextHeight = Math.max(22, el.scrollHeight)
+    el.style.height = `${nextHeight}px`
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!editingCell || !rootRef.current) return
+    const el = rootRef.current.querySelector<HTMLTextAreaElement>(
+      `[data-row="${editingCell.row}"][data-column="${editingCell.col}"]`
+    )
+    if (el) {
+      autoResizeTextarea(el)
+    }
+    updateToolbarPosition()
+  }, [editingCell, table.rows, table.columns, table.widths, autoResizeTextarea, updateToolbarPosition])
+
   // Focus and start editing a specific cell
   const startEditing = (cell: Cell, selectAll = false) => {
     if (readOnly) return
@@ -255,6 +274,7 @@ export function EditableTable({
         `[data-row="${cell.row}"][data-column="${cell.col}"]`
       )
       if (el) {
+        autoResizeTextarea(el)
         el.focus()
         if (selectAll) {
           el.select()
@@ -536,6 +556,7 @@ export function EditableTable({
 
   // Cell change handler (with wikilink detection)
   const handleCellChange = (cell: Cell, value: string, targetEl: HTMLTextAreaElement) => {
+    autoResizeTextarea(targetEl)
     editCell(cell, value)
 
     if (!allNotes || allNotes.length === 0) return
@@ -1258,14 +1279,15 @@ export function EditableTable({
                           {/* Column Header Content */}
                           {editingCell && editingCell.row === -1 && editingCell.col === cIdx ? (
                             <textarea
+                              ref={autoResizeTextarea}
                               rows={1}
                               autoFocus
                               data-row={-1}
                               data-column={cIdx}
                               value={colName}
                               placeholder="Nome da coluna"
-                              className="w-full bg-transparent resize-none outline-none border-none p-0 text-inherit font-inherit leading-normal text-zinc-100"
-                              style={{ textAlign: table.alignments[cIdx] || 'left' }}
+                              className="block w-full bg-transparent resize-none overflow-hidden outline-none border-none p-0 m-0 text-inherit font-inherit leading-normal break-words text-zinc-100"
+                              style={{ textAlign: table.alignments[cIdx] || 'left', minHeight: '22px' }}
                               onChange={e => handleCellChange({ row: -1, col: cIdx }, e.target.value, e.target)}
                               onKeyDown={e => handleCellKeyDown(e, { row: -1, col: cIdx })}
                               onBlur={() => setEditingCell(null)}
@@ -1406,12 +1428,13 @@ export function EditableTable({
                             >
                               {isCellEditing ? (
                                 <textarea
+                                  ref={autoResizeTextarea}
                                   rows={1}
                                   autoFocus
                                   data-row={rIdx}
                                   data-column={cIdx}
                                   value={cellText}
-                                  className="w-full bg-transparent resize-none outline-none border-none p-0 text-inherit font-inherit leading-normal"
+                                  className="block w-full bg-transparent resize-none overflow-hidden outline-none border-none p-0 m-0 text-inherit font-inherit leading-normal break-words"
                                   style={{
                                     textAlign: table.alignments[cIdx] || 'left',
                                     minHeight: '22px'
