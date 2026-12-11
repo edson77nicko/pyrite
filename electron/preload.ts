@@ -54,6 +54,28 @@ const electronAPI = {
     ipcRenderer.invoke('vault:createVault', params) as Promise<{ success: boolean; vaultPath?: string; error?: string }>,
   importHtml: (params: { vaultPath: string; targetFolder?: string }) =>
     ipcRenderer.invoke('vault:importHtml', params) as Promise<{ success: boolean; canceled?: boolean; files?: VaultFileItem[]; error?: string }>,
+  pickAndSaveImage: (params: { vaultPath: string }) =>
+    ipcRenderer.invoke('vault:pickAndSaveImage', params) as Promise<{
+      success: boolean
+      canceled?: boolean
+      images?: { relativePath: string; alt: string; filePath: string }[]
+      error?: string
+    }>,
+  saveImageBuffer: (params: { vaultPath: string; dataBase64: string; fileName?: string; mimeType?: string }) =>
+    ipcRenderer.invoke('vault:saveImageBuffer', params) as Promise<{
+      success: boolean
+      relativePath?: string
+      alt?: string
+      filePath?: string
+      error?: string
+    }>,
+  exportNotePdf: (params: { title: string; html: string }) =>
+    ipcRenderer.invoke('vault:exportNotePdf', params) as Promise<{
+      success: boolean
+      canceled?: boolean
+      filePath?: string
+      error?: string
+    }>,
   onVaultChanged: (callback: (data: { filename?: string }) => void) => {
     const handler = (_event: any, data: any) => callback(data)
     ipcRenderer.on('vault:changed', handler)

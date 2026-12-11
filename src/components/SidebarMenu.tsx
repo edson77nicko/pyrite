@@ -21,11 +21,12 @@ import {
   ChevronRight,
   ArrowLeft,
   Check,
-  X
+  X,
+  FileDown
 } from 'lucide-react'
 import type { Note } from '../types'
 
-export type SidebarAction = 'new-note' | 'new-draw' | 'new-mindmap' | 'new-html' | 'import-html' | 'new-folder' | 'search' | 'open' | 'copy' | 'move' | 'favorite' | 'copy-path' | 'copy-relative' | 'reveal' | 'external' | 'rename' | 'delete'
+export type SidebarAction = 'new-note' | 'new-draw' | 'new-mindmap' | 'new-html' | 'import-html' | 'new-folder' | 'search' | 'open' | 'copy' | 'move' | 'favorite' | 'export-pdf' | 'copy-path' | 'copy-relative' | 'reveal' | 'external' | 'rename' | 'delete'
 interface Props {
   context: { x: number; y: number; note?: Note; folder?: string }
   folders: string[]
@@ -433,6 +434,7 @@ export function SidebarMenu({ context, folders, isVaultRoot, onClose, onAction }
           {!isVaultRoot && <>{separator}{item('copy', 'Fazer uma cópia', Copy)}{item('move', context.note ? 'Mover arquivo para…' : 'Mover pasta para…', FolderInput)}</>}
           {!context.note && item('search', 'Pesquisa na pasta', Search)}
           {context.note && item('favorite', context.note.isFavorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos', Star)}
+          {context.note && (!context.note.type || context.note.type === 'note') && item('export-pdf', 'Exportar como PDF', FileDown)}
           {separator}{item('copy-path', 'Copiar caminho', Clipboard)}{item('copy-relative', 'Copiar caminho relativo', Clipboard)}
           {window.electronAPI?.isElectron && <>{separator}{context.note?.filePath && item('external', 'Abrir com o aplicativo padrão', ExternalLink)}{item('reveal', 'Mostrar na pasta', FolderInput)}</>}
           {!isVaultRoot && <>{separator}{item('rename', 'Renomear', Pencil)}{item('delete', 'Apagar', Trash2)}</>}

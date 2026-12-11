@@ -15,6 +15,7 @@ import { createEmptyMindMapDocument, isMindMapContent, parseMindMapDocument, ser
 import { loadTasks, saveTasks, loadTaskSettings, saveTaskSettings, DEFAULT_BOARDS, DEFAULT_TASK_SETTINGS } from './utils/taskStorage'
 import { loadMultiAgentStoreSync, saveMultiAgentStore, evaluateAutomationsBackground, registerWorkflowCommitNote, registerWorkflowCommitTasks, resumeWorkflowRun } from './utils/multiAgentEngine'
 import { maybeAutoSaveNoteVersion, saveNoteVersion } from './utils/versionHistoryStorage'
+import { exportNoteAsPdf } from './utils/notePdfExport'
 import { Ribbon } from './components/Ribbon'
 import { TabHeader } from './components/TabHeader'
 import { Sidebar } from './components/Sidebar'
@@ -1284,6 +1285,11 @@ export const App: React.FC = () => {
       setCurrentNoteId(note.id); setCurrentView('editor'); return
     }
     if (action === 'favorite' && note) { handleToggleFavorite(note.id); return }
+    if (action === 'export-pdf' && note) {
+      const res = await exportNoteAsPdf({ title: note.title, content: note.content, folder: note.folder })
+      if (!res.success && !res.canceled) throw new Error(res.error || 'Não foi possível exportar o PDF.')
+      return
+    }
     if (action === 'copy-path' || action === 'copy-relative') { await navigator.clipboard.writeText(action === 'copy-relative' ? relative : absolute); return }
     if (action === 'reveal') { if (note?.filePath) await api?.revealInExplorer(note.filePath); else await api?.openInExplorer(absolute); return }
     if (action === 'external') { if (api) check(await api.managePath({ vaultPath: vaultPath!, source: absolute, action: 'open' })); return }

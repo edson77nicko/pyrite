@@ -1,7 +1,8 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, protocol, net } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import crypto from 'node:crypto'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { autoUpdater } from 'electron-updater'
 import { createVaultLibrary } from './vaultLibrary'
 import { readCanvas, writeCanvas } from './canvasStorage'
@@ -28,6 +29,20 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL
   : RENDERER_DIST
 
 let win: BrowserWindow | null = null
+
+// Register custom protocol before app is ready to securely serve vault assets (e.g., images in .pyrite/assets)
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'pyrite-asset',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      bypassCSP: true,
+    },
+  },
+])
 
 function createWindow() {
   const isMac = process.platform === 'darwin'
@@ -1014,7 +1029,215 @@ ipcMain.handle('ai:chat', async (_event, params: {
   }
 })
 
-app.whenReady().then(createWindow)
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.avif'])
+
+function sanitizeAssetBaseName(rawName: string): string {
+  const cleaned = rawName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  return cleaned || 'imagem'
+}
+
+function getExtensionFromMime(mimeType?: string): string {
+  const normalized = (mimeType || '').toLowerCase().split(';')[0].trim()
+  switch (normalized) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return '.jpg'
+    case 'image/gif':
+      return '.gif'
+    case 'image/webp':
+      return '.webp'
+    case 'image/svg+xml':
+      return '.svg'
+    case 'image/bmp':
+      return '.bmp'
+    case 'image/avif':
+      return '.avif'
+    default:
+      return '.png'
+  }
+}
+
+// IPC: Pick one or more images via native dialog and copy them into <vault>/.pyrite/assets/
+ipcMain.handle('vault:pickAndSaveImage', async (_event, params: { vaultPath: string }) => {
+  try {
+    if (!win) return { success: false, error: 'Janela indisponível.' }
+    const authorizedVault = assertAuthorizedVault(params?.vaultPath)
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Selecionar Imagem para a Nota',
+      buttonLabel: 'Inserir Imagem',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Imagens', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif'] },
+      ],
+    })
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: false, canceled: true }
+    }
+
+    const assetsDir = path.join(authorizedVault, '.pyrite', 'assets')
+    fs.mkdirSync(assetsDir, { recursive: true })
+
+    const savedImages: { relativePath: string; alt: string; filePath: string }[] = []
+
+    for (const sourcePath of result.filePaths) {
+      if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) continue
+      const origExt = path.extname(sourcePath).toLowerCase()
+      const ext = ALLOWED_IMAGE_EXTS.has(origExt) ? origExt : '.png'
+      const origBase = path.basename(sourcePath, origExt) || 'imagem'
+      const safeBase = sanitizeAssetBaseName(origBase)
+      const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+      const fileName = `${safeBase}-${uniqueSuffix}${ext}`
+      const destPath = path.join(assetsDir, fileName)
+
+      fs.copyFileSync(sourcePath, destPath)
+      savedImages.push({
+        relativePath: `.pyrite/assets/${fileName}`,
+        alt: origBase,
+        filePath: destPath,
+      })
+    }
+
+    return { success: true, images: savedImages }
+  } catch (error: any) {
+    return { success: false, error: error?.message || 'Não foi possível importar a imagem.' }
+  }
+})
+
+// IPC: Save a pasted or dropped image buffer into <vault>/.pyrite/assets/
+ipcMain.handle('vault:saveImageBuffer', async (_event, params: {
+  vaultPath: string
+  dataBase64: string
+  fileName?: string
+  mimeType?: string
+}) => {
+  try {
+    const authorizedVault = assertAuthorizedVault(params?.vaultPath)
+    if (!params?.dataBase64) return { success: false, error: 'Dados de imagem inválidos.' }
+
+    const assetsDir = path.join(authorizedVault, '.pyrite', 'assets')
+    fs.mkdirSync(assetsDir, { recursive: true })
+
+    const rawBase64 = params.dataBase64.includes(',')
+      ? params.dataBase64.split(',').pop() || ''
+      : params.dataBase64
+    const buffer = Buffer.from(rawBase64, 'base64')
+
+    const parsedExt = params.fileName ? path.extname(params.fileName).toLowerCase() : ''
+    const ext = ALLOWED_IMAGE_EXTS.has(parsedExt) ? parsedExt : getExtensionFromMime(params.mimeType)
+    const origBase = params.fileName ? path.basename(params.fileName, parsedExt) : 'imagem'
+    const safeBase = sanitizeAssetBaseName(origBase)
+    const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+    const targetName = `${safeBase}-${uniqueSuffix}${ext}`
+    const destPath = path.join(assetsDir, targetName)
+
+    fs.writeFileSync(destPath, buffer)
+
+    return {
+      success: true,
+      relativePath: `.pyrite/assets/${targetName}`,
+      alt: origBase || 'imagem',
+      filePath: destPath,
+    }
+  } catch (error: any) {
+    return { success: false, error: error?.message || 'Não foi possível salvar a imagem no cofre.' }
+  }
+})
+
+// IPC: Export a note HTML document to a PDF file chosen by the user
+ipcMain.handle('vault:exportNotePdf', async (_event, params: { title: string; html: string }) => {
+  let printWin: BrowserWindow | null = null
+  try {
+    if (!win) return { success: false, error: 'Janela indisponível.' }
+    const rawTitle = (params?.title || 'Nota').trim()
+    const safeFileName = rawTitle
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100) || 'Nota'
+
+    const saveResult = await dialog.showSaveDialog(win, {
+      title: 'Exportar Nota como PDF',
+      defaultPath: path.join(app.getPath('documents'), `${safeFileName}.pdf`),
+      buttonLabel: 'Exportar PDF',
+      filters: [{ name: 'Documento PDF', extensions: ['pdf'] }],
+    })
+
+    if (saveResult.canceled || !saveResult.filePath) {
+      return { success: false, canceled: true }
+    }
+
+    printWin = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 1200,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    })
+
+    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(params.html || '')}`
+    await printWin.loadURL(dataUrl)
+
+    // Wait for all images (including pyrite-asset:// vault images) to finish loading
+    await printWin.webContents.executeJavaScript(`
+      Promise.all(
+        Array.from(document.images).map(img =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise(resolve => {
+                img.onload = resolve
+                img.onerror = resolve
+                setTimeout(resolve, 4000)
+              })
+        )
+      )
+    `).catch(() => {})
+
+    const pdfBuffer = await printWin.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      margins: { marginType: 'default' },
+    })
+
+    fs.writeFileSync(saveResult.filePath, pdfBuffer)
+    return { success: true, filePath: saveResult.filePath }
+  } catch (error: any) {
+    return { success: false, error: error?.message || 'Não foi possível exportar o PDF.' }
+  } finally {
+    if (printWin && !printWin.isDestroyed()) {
+      printWin.close()
+    }
+  }
+})
+
+app.whenReady().then(() => {
+  protocol.handle('pyrite-asset', async (request) => {
+    try {
+      const url = new URL(request.url)
+      const vaultParam = url.searchParams.get('vault')
+      const relPath = url.searchParams.get('path')
+      if (!vaultParam || !relPath) return new Response('Bad Request', { status: 400 })
+      const authorizedVault = assertAuthorizedVault(vaultParam)
+      const resolved = resolveConfinedPath(authorizedVault, relPath)
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        return new Response('Not Found', { status: 404 })
+      }
+      return net.fetch(pathToFileURL(resolved).toString())
+    } catch {
+      return new Response('Forbidden', { status: 403 })
+    }
+  })
+
+  createWindow()
+})
 
 // Sidebar management: constrain every operation to the selected vault.
 ipcMain.handle('vault:managePath', async (_event, params: { vaultPath: string; source: string; destination?: string; action: string }) => {

@@ -10,6 +10,7 @@ import {
   parseHeaderMeta
 } from '../utils/artifactParser'
 import { splitTableRow, TABLE_METADATA } from '../utils/markdownTable'
+import { resolveVaultImageSrc } from '../utils/vaultAssets'
 import { healCorruptedHtml } from './LivePreviewEditor'
 
 interface MarkdownRendererProps {
@@ -571,6 +572,24 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
           </div>
         </div>
       )
+      continue
+    }
+
+    // Image line: ![alt](src)
+    const imgMatch = line.trim().match(/^!\[(.*?)\]\((.+)\)$/)
+    if (imgMatch) {
+      const alt = imgMatch[1] || 'imagem'
+      const resolvedSrc = resolveVaultImageSrc(imgMatch[2])
+      blocks.push(
+        <div key={`img-${i}`} className="my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full">
+          <img
+            src={resolvedSrc}
+            alt={alt}
+            className="rounded-lg max-h-[500px] object-contain w-auto mx-auto block"
+          />
+        </div>
+      )
+      i++
       continue
     }
 

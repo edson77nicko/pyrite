@@ -18,13 +18,16 @@ import {
   MessageSquare,
   Palette,
   Search,
-  History
+  History,
+  FileDown,
+  Check
 } from 'lucide-react'
 import { NotionColorPicker } from './NotionColorPicker'
 import { NoteCommentsModal } from './NoteCommentsModal'
 import { NoteHistoryModal } from './NoteHistoryModal'
 import { getNoteComments } from '../utils/commentsStorage'
 import { getNoteVersions } from '../utils/versionHistoryStorage'
+import { exportNoteAsPdf } from '../utils/notePdfExport'
 import type { NoteComment } from '../types/comments'
 
 interface EditorProps {
@@ -55,6 +58,7 @@ export const Editor: React.FC<EditorProps> = ({
   const committedTitleRef = useRef<string>(note.title)
   const [isCommentsModalOpen, setIsCommentsModalOpen] = useState(false)
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false)
+  const [pdfExportState, setPdfExportState] = useState<'idle' | 'exporting' | 'done'>('idle')
   const [versionsCount, setVersionsCount] = useState<number>(() => getNoteVersions(note.id).length)
   const [isHeaderColorOpen, setIsHeaderColorOpen] = useState(false)
   const headerColorBtnRef = useRef<HTMLButtonElement>(null)
@@ -198,6 +202,30 @@ export const Editor: React.FC<EditorProps> = ({
     medium: 'text-sm font-size-medium leading-relaxed',
     large: 'text-base font-size-large leading-relaxed'
   }[settings.fontSize]
+
+  const handleExportPdf = async () => {
+    if (pdfExportState === 'exporting') return
+    setPdfExportState('exporting')
+    try {
+      const res = await exportNoteAsPdf({
+        title: title || note.title || 'Sem título',
+        content,
+        folder: note.folder,
+      })
+      if (res.success) {
+        setPdfExportState('done')
+        setTimeout(() => setPdfExportState('idle'), 2000)
+      } else {
+        setPdfExportState('idle')
+        if (!res.canceled && res.error) {
+          alert(`Erro ao exportar PDF: ${res.error}`)
+        }
+      }
+    } catch (err: any) {
+      setPdfExportState('idle')
+      alert(`Erro ao exportar PDF: ${err?.message || 'Erro desconhecido'}`)
+    }
+  }
 
   return (
     <div className="app-editor-pane flex flex-col h-full bg-[#121215] overflow-hidden relative">
@@ -356,6 +384,31 @@ export const Editor: React.FC<EditorProps> = ({
               </button>
             </div>
           )}
+
+          {/* Export Note as PDF Button */}
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={pdfExportState === 'exporting'}
+            className={`relative p-1.5 rounded-lg border transition-all cursor-pointer disabled:opacity-50 ${
+              pdfExportState === 'done'
+                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400 shadow-sm'
+                : 'border-zinc-800/80 bg-zinc-900/40 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700'
+            }`}
+            title={
+              pdfExportState === 'exporting'
+                ? 'Gerando PDF...'
+                : pdfExportState === 'done'
+                  ? 'PDF exportado com sucesso!'
+                  : 'Exportar nota como PDF'
+            }
+          >
+            {pdfExportState === 'done' ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <FileDown className={`w-3.5 h-3.5 ${pdfExportState === 'exporting' ? 'animate-pulse' : ''}`} />
+            )}
+          </button>
 
           {/* Note Version History Button */}
           <button

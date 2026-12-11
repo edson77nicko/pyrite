@@ -16,6 +16,7 @@ import { parseCodeInfo, serializeCodeBlock, serializeCallout } from '../utils/ed
 import type { CodeBlockData, CalloutData } from '../utils/editorBlocks'
 import { ensureEditorLandingZones, exitEditorBlock, focusBlankEditorLine, insertEditorBlock } from '../utils/editorSurface'
 import { DEFAULT_TABLE, TABLE_METADATA } from '../utils/markdownTable'
+import { resolveVaultImageSrc, extractRawImageSrc } from '../utils/vaultAssets'
 import type { Note } from '../types'
 import {
   Heading1,
@@ -25,6 +26,7 @@ import {
   List,
   ListOrdered,
   Table as TableIcon,
+  Image as ImageIcon,
   Sparkles,
   Link2,
   Divide,
@@ -135,6 +137,12 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     title: 'Tabela',
     icon: <TableIcon className="w-3.5 h-3.5" />,
     keywords: ['tabela', 'table', 'grade']
+  },
+  {
+    id: 'image',
+    title: 'Imagem',
+    icon: <ImageIcon className="w-3.5 h-3.5" />,
+    keywords: ['imagem', 'image', 'img', 'foto', 'photo', 'picture', 'figura', 'anexo']
   },
   {
     id: 'code',
@@ -248,7 +256,8 @@ function formatInlineHtml(rawText: string, allNotes: Note[] = []): string {
         if (match) {
           const alt = match[1] || 'imagem'
           const src = match[2]
-          return `<img src="${src}" alt="${escapeHtml(alt)}" class="rounded-xl max-w-full my-3 shadow-md border border-zinc-800" />`
+          const resolvedSrc = resolveVaultImageSrc(src)
+          return `<img src="${escapeHtml(resolvedSrc)}" data-raw-img="${encodeURIComponent(src)}" alt="${escapeHtml(alt)}" class="rounded-xl max-w-full my-3 shadow-md border border-zinc-800" />`
         }
       }
 
@@ -341,6 +350,12 @@ function codeShell(block: CodeBlockData): string {
 
 function calloutShell(block: CalloutData): string {
   return `<div class="callout-wrapper my-4" contenteditable="false" data-type="callout" data-callout-type="${escapeHtml(block.type)}" data-callout-title="${encodeURIComponent(block.title)}" data-raw-callout="${encodeURIComponent(block.content)}"><div data-callout-host>Carregando destaque…</div></div>`
+}
+
+function imageShell(rawSrc: string, alt = 'imagem'): string {
+  const safeAlt = escapeHtml(alt || 'imagem')
+  const resolvedSrc = resolveVaultImageSrc(rawSrc)
+  return `<div class="image-wrapper group/img relative my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full" contenteditable="false" data-raw-img="${encodeURIComponent(rawSrc)}" data-img-alt="${safeAlt}"><img src="${escapeHtml(resolvedSrc)}" alt="${safeAlt}" class="rounded-lg max-h-[500px] object-contain w-auto mx-auto block" /><button type="button" class="image-delete-btn absolute top-2.5 right-2.5 opacity-0 group-hover/img:opacity-100 transition-opacity px-2 py-1 rounded-lg bg-zinc-950/85 hover:bg-rose-600 text-zinc-200 hover:text-white border border-zinc-700/80 text-[11px] font-medium cursor-pointer shadow-lg" title="Remover imagem">Remover</button></div>`
 }
 
 interface EmbeddedHost {
@@ -459,11 +474,7 @@ function markdownToHtml(md: string, allNotes: Note[], noteTitle?: string): strin
     if (imgLineMatch) {
       const alt = imgLineMatch[1] || 'imagem'
       const src = imgLineMatch[2]
-      htmlParts.push(`
-        <div class="image-wrapper my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full" contenteditable="false" data-raw-img="${encodeURIComponent(src)}" data-img-alt="${escapeHtml(alt)}">
-          <img src="${src}" alt="${escapeHtml(alt)}" class="rounded-lg max-h-[500px] object-contain w-auto mx-auto" />
-        </div>
-      `)
+      htmlParts.push(imageShell(src, alt))
       i++
       continue
     }
@@ -559,8 +570,9 @@ function domToMarkdown(root: HTMLElement): string {
       // Images (image-wrapper or img)
       if (tag === 'img' || el.classList.contains('image-wrapper')) {
         const img = tag === 'img' ? (el as HTMLImageElement) : el.querySelector('img')
-        const src = img?.getAttribute('src') || decodeURIComponent(el.getAttribute('data-raw-img') || '')
-        const alt = img?.getAttribute('alt') || el.getAttribute('data-img-alt') || 'imagem'
+        const rawAttr = el.getAttribute('data-raw-img') || img?.getAttribute('data-raw-img') || ''
+        const src = (rawAttr ? decodeURIComponent(rawAttr) : '') || extractRawImageSrc(img?.getAttribute('src') || '')
+        const alt = el.getAttribute('data-img-alt') || img?.getAttribute('alt') || 'imagem'
         return src ? `![${alt}](${src})` : ''
       }
 
@@ -616,8 +628,9 @@ function domToMarkdown(root: HTMLElement): string {
     // 0. Image Card or standalone <img>
     if (el.classList.contains('image-wrapper') || el.hasAttribute('data-raw-img') || tag === 'img') {
       const img = tag === 'img' ? (el as HTMLImageElement) : el.querySelector('img')
-      const src = img?.getAttribute('src') || decodeURIComponent(el.getAttribute('data-raw-img') || '')
-      const alt = img?.getAttribute('alt') || el.getAttribute('data-img-alt') || 'imagem'
+      const rawAttr = el.getAttribute('data-raw-img') || img?.getAttribute('data-raw-img') || ''
+      const src = (rawAttr ? decodeURIComponent(rawAttr) : '') || extractRawImageSrc(img?.getAttribute('src') || '')
+      const alt = el.getAttribute('data-img-alt') || img?.getAttribute('alt') || 'imagem'
       if (src) lines.push(`![${alt}](${src})`)
       continue
     }
@@ -1666,34 +1679,138 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
     }
   }))
 
+  const imageInputRef = useRef<HTMLInputElement>(null)
+  const savedImageRangeRef = useRef<Range | null>(null)
+
+  const getActiveVaultPath = () => {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem('pyrite_electron_vault_path') : null
+  }
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error || new Error('Erro ao ler arquivo'))
+      reader.readAsDataURL(file)
+    })
+
+  const saveFileAsVaultImage = async (file: File): Promise<{ src: string; alt: string } | null> => {
+    const dataUrl = await readFileAsDataUrl(file)
+    if (!dataUrl) return null
+    const defaultAlt = file.name ? file.name.replace(/\.[^.]+$/, '') : 'imagem'
+    const vaultPath = getActiveVaultPath()
+
+    if (window.electronAPI?.isElectron && window.electronAPI.saveImageBuffer && vaultPath) {
+      const saved = await window.electronAPI.saveImageBuffer({
+        vaultPath,
+        dataBase64: dataUrl,
+        fileName: file.name || 'imagem.png',
+        mimeType: file.type || 'image/png',
+      })
+      if (saved.success && saved.relativePath) {
+        return { src: saved.relativePath, alt: saved.alt || defaultAlt }
+      }
+    }
+
+    return { src: dataUrl, alt: defaultAlt }
+  }
+
+  const insertImagesAtRange = (images: { src: string; alt: string }[], targetRange?: Range | null) => {
+    if (!containerRef.current || images.length === 0) return
+    containerRef.current.focus()
+
+    if (targetRange && containerRef.current.contains(targetRange.startContainer)) {
+      const sel = window.getSelection()
+      if (sel) {
+        sel.removeAllRanges()
+        sel.addRange(targetRange)
+      }
+    }
+
+    let lastBlock: HTMLElement | null = null
+    for (const img of images) {
+      lastBlock = insertBlock(imageShell(img.src, img.alt))
+    }
+
+    if (lastBlock && containerRef.current) {
+      exitEditorBlock(containerRef.current, lastBlock)
+    }
+    handleSync()
+  }
+
+  const triggerImagePicker = async () => {
+    const sel = window.getSelection()
+    let savedRange: Range | null = null
+    if (sel && sel.rangeCount > 0 && containerRef.current?.contains(sel.getRangeAt(0).startContainer)) {
+      savedRange = sel.getRangeAt(0).cloneRange()
+    }
+
+    const vaultPath = getActiveVaultPath()
+    if (window.electronAPI?.isElectron && window.electronAPI.pickAndSaveImage && vaultPath) {
+      try {
+        const res = await window.electronAPI.pickAndSaveImage({ vaultPath })
+        if (res.success && res.images && res.images.length > 0) {
+          insertImagesAtRange(
+            res.images.map(img => ({ src: img.relativePath, alt: img.alt })),
+            savedRange
+          )
+        }
+      } catch (err) {
+        console.error('Erro ao selecionar imagem:', err)
+      }
+      return
+    }
+
+    // Web fallback
+    savedImageRangeRef.current = savedRange
+    imageInputRef.current?.click()
+  }
+
+  const handleWebImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).filter(f => f.type.startsWith('image/'))
+    e.target.value = ''
+    if (files.length === 0) return
+
+    const results: { src: string; alt: string }[] = []
+    for (const file of files) {
+      const saved = await saveFileAsVaultImage(file)
+      if (saved) results.push(saved)
+    }
+    insertImagesAtRange(results, savedImageRangeRef.current)
+    savedImageRangeRef.current = null
+  }
+
   // Handle image, markdown and rich media pasting directly into the document
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     const items = e.clipboardData?.items
     if (!items) return
 
+    const imageFiles: File[] = []
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
       if (item.type.indexOf('image') !== -1) {
-        e.preventDefault()
         const file = item.getAsFile()
-        if (!file) continue
-
-        const reader = new FileReader()
-        reader.onload = (event) => {
-          const dataUrl = event.target?.result as string
-          if (!dataUrl) return
-
-          const imgHtml = `
-            <div class="image-wrapper my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full" contenteditable="false" data-raw-img="${encodeURIComponent(dataUrl)}" data-img-alt="imagem">
-              <img src="${dataUrl}" alt="imagem" class="rounded-lg max-h-[500px] object-contain w-auto mx-auto" />
-            </div>
-            <p class="my-1.5 text-[13px] md:text-sm text-zinc-300 leading-relaxed"><br></p>
-          `
-          insertBlock(imgHtml)
-        }
-        reader.readAsDataURL(file)
-        return
+        if (file) imageFiles.push(file)
       }
+    }
+
+    if (imageFiles.length > 0) {
+      e.preventDefault()
+      const sel = window.getSelection()
+      const savedRange =
+        sel && sel.rangeCount > 0 && containerRef.current?.contains(sel.getRangeAt(0).startContainer)
+          ? sel.getRangeAt(0).cloneRange()
+          : null
+
+      void (async () => {
+        const savedImages: { src: string; alt: string }[] = []
+        for (const file of imageFiles) {
+          const saved = await saveFileAsVaultImage(file)
+          if (saved) savedImages.push(saved)
+        }
+        insertImagesAtRange(savedImages, savedRange)
+      })()
+      return
     }
 
     // Handle plain text, markdown or styled HTML pasting
@@ -2201,6 +2318,9 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
       }
     } else if (cmdId === 'table') {
       insertTableBlock()
+    } else if (cmdId === 'image') {
+      void triggerImagePicker()
+      return
     } else if (cmdId === 'code') {
       insertBlock(codeShell({ title: '', language: '', content: '' }))
     } else if (cmdId === 'callout-note' || cmdId === 'callout-tip' || cmdId === 'callout-warning') {
@@ -2688,7 +2808,14 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
   }
 
   const handleEditorDragOver = (e: React.DragEvent) => {
-    if (!draggedBlock || !containerRef.current) return
+    if (!containerRef.current) return
+    // Allow dropping external image files into the editor
+    if (!draggedBlock && isEditable && e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      return
+    }
+    if (!draggedBlock) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'move'
 
@@ -2714,7 +2841,26 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
   }
 
   const handleEditorDrop = (e: React.DragEvent) => {
-    if (!draggedBlock || !containerRef.current) return
+    if (!containerRef.current) return
+
+    // Handle external image files dropped onto the editor
+    if (!draggedBlock && isEditable && e.dataTransfer?.files?.length) {
+      const imageFiles = Array.from(e.dataTransfer.files).filter(f => f.type.startsWith('image/'))
+      if (imageFiles.length > 0) {
+        e.preventDefault()
+        void (async () => {
+          const savedImages: { src: string; alt: string }[] = []
+          for (const file of imageFiles) {
+            const saved = await saveFileAsVaultImage(file)
+            if (saved) savedImages.push(saved)
+          }
+          insertImagesAtRange(savedImages, null)
+        })()
+        return
+      }
+    }
+
+    if (!draggedBlock) return
     e.preventDefault()
     draggedBlock.classList.remove('opacity-40')
     setDropIndicator(null)
@@ -2752,6 +2898,16 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
       focusBlankEditorLine(containerRef.current, e.clientY)
       return
     }
+    // 0. Image Delete Button Click
+    const imgDeleteBtn = (e.target as HTMLElement).closest('.image-delete-btn') as HTMLElement | null
+    if (imgDeleteBtn && isEditable) {
+      e.preventDefault()
+      e.stopPropagation()
+      const wrapper = imgDeleteBtn.closest('.image-wrapper') as HTMLElement | null
+      if (wrapper) deleteBlock(wrapper)
+      return
+    }
+
     // 1. Wikilink Navigation Click (Always follows the link to open the target note)
     const wikiTargetEl = (e.target as HTMLElement).closest('.wiki-link') as HTMLElement | null
     if (wikiTargetEl) {
@@ -2900,6 +3056,16 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
         }
       }}
     >
+      {/* Hidden file input fallback for inserting images in web mode */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleWebImageFileChange}
+        className="hidden"
+      />
+
       {/* The Single Unified Dynamic Content Surface (Like Notion / AppFlowy) */}
       <div
         ref={containerRef}
