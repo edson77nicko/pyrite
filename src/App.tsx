@@ -1944,6 +1944,7 @@ export const App: React.FC = () => {
             vaultPath={vaultPath || undefined}
             currentNote={currentNote}
             allNotes={notes}
+            allFolders={folders}
             onConnectNote={handleConnectNote}
             onAddTag={handleAddTag}
             onInsertSnippet={handleInsertSnippet}
@@ -1961,7 +1962,7 @@ export const App: React.FC = () => {
                 : (initialContent || '')
 
               const newNote: Note = {
-                id: `${type}_${Date.now()}`,
+                id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                 title,
                 content,
                 folder: targetFolder,
@@ -1970,9 +1971,19 @@ export const App: React.FC = () => {
                 createdAt: Date.now(),
                 updatedAt: Date.now()
               }
-              const updated = [newNote, ...notes]
-              setNotes(updated)
-              saveNotes(updated)
+              setNotes(prev => {
+                const updated = [newNote, ...prev]
+                saveNotes(updated)
+                return updated
+              })
+              if (targetFolder && targetFolder !== 'Início') {
+                setFolders(prev => {
+                  if (prev.some(f => f.toLowerCase() === targetFolder.toLowerCase())) return prev
+                  const nextFolders = [...prev, targetFolder]
+                  saveFolders(nextFolders)
+                  return nextFolders
+                })
+              }
               handleSelectNote(newNote.id, newNote)
 
               if (window.electronAPI?.isElectron && vaultPath) {

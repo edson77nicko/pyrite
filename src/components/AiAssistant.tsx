@@ -23,6 +23,15 @@ import {
 } from '../utils/multiAgentEngine'
 import { mindMapToMarkdownOutline, parseMindMapDocument, serializeMindMapDocument, isMindMapContent, cleanNodeTitle } from '../utils/mindMapUtils'
 import { saveNoteVersion, getNoteVersionById } from '../utils/versionHistoryStorage'
+import {
+  buildFolderTreeContextSummary,
+  executeVaultTool,
+  getAllKnownFolders,
+  parseTaskQueueBlock,
+  parseVaultToolCalls,
+  resolveExistingVaultFolder,
+  type ExecutionQueueStep
+} from '../utils/vaultContextTools'
 import { MarkdownRenderer } from './MarkdownRenderer'
 import { AiSettingsModal } from './AiSettingsModal'
 import { FolderTreePicker } from './FolderTreePicker'
@@ -92,6 +101,7 @@ export interface ChatMessage {
   isActionable?: boolean
   isAudio?: boolean
   proposedEdit?: NoteEditAction
+  executionQueue?: ExecutionQueueStep[]
 }
 
 export interface AgentSpecialty {
@@ -313,6 +323,8 @@ export function parseNoteEditActions(
   cleanText = cleanText
     .replace(/<<<(?:PATCH_NOTE|patch_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
     .replace(/<<<(?:REPLACE_NOTE|replace_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
+    .replace(/<<<(?:TASK_QUEUE|task_queue)>>>[\s\S]*?(?:<<<(?:END_TASK_QUEUE|end_task_queue)>>>|$)/gi, '')
+    .replace(/<<<(?:VAULT_TOOL|vault_tool)>>>[\s\S]*?(?:<<<(?:END_VAULT_TOOL|end_vault_tool)>>>|$)/gi, '')
     .trim()
 
   return { displayText: cleanText, patchAction, explicitTargetTitle }
@@ -729,6 +741,8 @@ export function parseMasterActions(text: string): {
     .replace(/\[CONSULTAR:\s*[^|\]]+?\s*\|\s*[^\]]+?\]/gi, '')
     .replace(/<<<(?:PATCH_NOTE|patch_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_PATCH_NOTE|end_patch_note)>>>|$)/gi, '')
     .replace(/<<<(?:REPLACE_NOTE|replace_note)(?:\s+target=["'][^"']+["'])?>>>[\s\S]*?(?:<<<(?:END_REPLACE_NOTE|end_replace_note)>>>|$)/gi, '')
+    .replace(/<<<(?:TASK_QUEUE|task_queue)>>>[\s\S]*?(?:<<<(?:END_TASK_QUEUE|end_task_queue)>>>|$)/gi, '')
+    .replace(/<<<(?:VAULT_TOOL|vault_tool)>>>[\s\S]*?(?:<<<(?:END_VAULT_TOOL|end_vault_tool)>>>|$)/gi, '')
 
   for (const rawBlock of consumedGenericJsonBlocks) {
     displayText = displayText.replace(rawBlock, '')
@@ -775,6 +789,77 @@ export const CollapsibleThought: React.FC<{ thought: string }> = ({ thought }) =
       {isOpen && (
         <div className="mt-1 ml-1 pl-3 border-l border-zinc-800 text-[11px] text-zinc-400 font-mono whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto custom-chat-scrollbar">
           {thought}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export const ExecutionQueueCard: React.FC<{ steps: ExecutionQueueStep[] }> = ({ steps }) => {
+  const [isOpen, setIsOpen] = useState(true)
+  if (!steps || steps.length === 0) return null
+
+  const doneCount = steps.filter(s => s.status === 'done').length
+  const isRunning = steps.some(s => s.status === 'running')
+
+  return (
+    <div className="my-1.5 rounded-xl border border-zinc-800/80 bg-[#101117] overflow-hidden text-xs">
+      <button
+        type="button"
+        onClick={() => setIsOpen(o => !o)}
+        className="w-full flex items-center justify-between px-3 py-2 bg-zinc-900/60 hover:bg-zinc-900/90 transition-colors cursor-pointer select-none"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {isRunning ? (
+            <Loader2 className="w-3.5 h-3.5 text-[var(--accent)] animate-spin shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          )}
+          <span className="font-medium text-zinc-200 truncate">
+            {isRunning ? 'Executando fila de tarefas...' : 'Fila de Execução Concluída'}
+          </span>
+          <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+            ({doneCount}/{steps.length})
+          </span>
+        </div>
+        <ChevronRight className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-200 ${isOpen ? 'rotate-90' : ''}`} />
+      </button>
+
+      {isOpen && (
+        <div className="px-3 py-2 space-y-1 border-t border-zinc-800/60">
+          {steps.map((step, idx) => (
+            <div key={step.id || idx} className="flex items-center justify-between gap-2 text-[11px] py-0.5">
+              <div className="flex items-center gap-2 min-w-0">
+                {step.status === 'done' ? (
+                  <Check className="w-3 h-3 text-emerald-400 shrink-0 stroke-[2.5]" />
+                ) : step.status === 'running' ? (
+                  <Loader2 className="w-3 h-3 text-[var(--accent)] animate-spin shrink-0" />
+                ) : step.status === 'error' ? (
+                  <X className="w-3 h-3 text-rose-400 shrink-0" />
+                ) : (
+                  <Clock className="w-3 h-3 text-zinc-600 shrink-0" />
+                )}
+                <span
+                  className={`truncate ${
+                    step.status === 'done'
+                      ? 'text-zinc-300'
+                      : step.status === 'running'
+                      ? 'text-zinc-100 font-medium'
+                      : step.status === 'error'
+                      ? 'text-rose-300'
+                      : 'text-zinc-500'
+                  }`}
+                >
+                  {step.label}
+                </span>
+              </div>
+              {step.detail && (
+                <span className="text-[10px] font-mono text-zinc-500 bg-zinc-900/90 border border-zinc-800 px-1.5 py-0.5 rounded shrink-0 max-w-[140px] truncate">
+                  {step.detail}
+                </span>
+              )}
+            </div>
+          ))}
         </div>
       )}
     </div>
@@ -1453,6 +1538,7 @@ interface AiAssistantProps {
   vaultPath?: string
   currentNote?: Note
   allNotes: Note[]
+  allFolders?: string[]
   onConnectNote: (targetTitle: string) => void
   onAddTag: (tag: string) => void
   onInsertSnippet?: (snippet: string) => void
@@ -1479,6 +1565,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
   vaultPath,
   currentNote,
   allNotes,
+  allFolders = [],
   onConnectNote,
   onAddTag: _onAddTag,
   onInsertSnippet,
@@ -2252,17 +2339,10 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     setEditingConvId(null)
   }
 
-  // Compute all available folders with note counts
+  // Compute all available folders with note counts (including empty folders from vault)
   const folderList = useMemo(() => {
-    const map = new Map<string, number>()
-    for (const n of allNotes) {
-      const f = n.folder?.trim() || 'Início'
-      map.set(f, (map.get(f) || 0) + 1)
-    }
-    return Array.from(map.entries())
-      .map(([folder, count]) => ({ folder, count }))
-      .sort((a, b) => a.folder.localeCompare(b.folder))
-  }, [allNotes])
+    return getAllKnownFolders(allNotes, allFolders)
+  }, [allNotes, allFolders])
 
   // Click outside listener for dropdown popovers
   useEffect(() => {
@@ -2758,21 +2838,9 @@ ${(effectiveNote.content || '').slice(0, 6000)}
           contextBlock += `\n---\n`
         }
 
-        // 3. Folder Context (if selected)
+        // 3. Recursive Folder & Subfolders Context (if selected)
         if (selectedFolderContext) {
-          const folderNotes = allNotes.filter(
-            n => (n.folder?.trim() || 'Início') === selectedFolderContext
-          )
-          contextBlock += `\n### PASTA COMPLETA EM CONTEXTO: "${selectedFolderContext}" (${folderNotes.length} notas no total)\nUse as informações e dados de todas as notas desta pasta para responder com profundidade e cruzamento de informações:\n`
-
-          let charBudget = 22000
-          for (const fn of folderNotes) {
-            if (charBudget <= 0) break
-            const snippet = fn.content.slice(0, 3500)
-            charBudget -= snippet.length
-            contextBlock += `\n--- NOTA DA PASTA: [[${fn.title}]] (Tags: ${fn.tags?.join(', ') || 'nenhuma'})\n${snippet}\n`
-          }
-          contextBlock += `\n---\n`
+          contextBlock += buildFolderTreeContextSummary(selectedFolderContext, allNotes, allFolders, 28000)
         }
 
         if (!isNoteContextActive && !selectedFolderContext && extraContextNotes.length === 0) {
@@ -2985,8 +3053,32 @@ ${allBoardsText ? `- ${allBoardsText}\n` : ''}${statusesList ? `- ${statusesList
           w => `- ⚡ **${w.name}** (id: "${w.id}", status: "${w.status}"): ${w.description || ''} (${w.nodes?.length || 0} etapas)`
         ).join('\n')
 
-        const availableFoldersText = folderList.map(f => `"${f.folder}"`).slice(0, 25).join(', ')
+        const availableFoldersText = folderList.map(f => `"${f.folder}"`).slice(0, 120).join(', ')
         const activeNoteFolder = effectiveNote?.folder || 'Entregas'
+
+        const vaultExplorerDirective = `EXPLORAÇÃO DE SUBPASTAS, FILA DE TAREFAS E SALVAMENTO EXATO:
+- Você tem acesso a TODO o cofre do usuário (inclusive subpastas de clientes, modelos, propostas, projetos, etc.).
+- REGRA DE SALVAMENTO EXATO DE PASTAS:
+  * Quando o usuário pedir para salvar um arquivo/contrato/nota na pasta de um cliente ou subpasta existente, você DEVE usar o CAMINHO COMPLETO EXATO da pasta existente no campo \`Pasta:\` do bloco \`<<<CREATE_NOTE>>>\` (ex: \`Pasta: Comercial/Clientes/Maria Silva\`).
+  * NUNCA invente uma pasta nova com nome parecido (ex: \`Maria\` ou \`Cliente Maria\`) se já existir uma pasta no cofre! Consulte a lista de pastas ou use \`list_folders\` antes de salvar.
+- FERRAMENTAS DE EXPLORAÇÃO EM FILA (MODO AGÊNTICO MULTI-ETAPAS):
+  Quando a solicitação exigir visitar várias pastas/subpastas, ler notas que não estão visíveis por completo ou executar uma sequência de tarefas em fila:
+  1) Você pode declarar o plano da fila com:
+     <<<TASK_QUEUE>>>
+     [
+       { "id": "step_1", "label": "Visitar pasta do cliente", "detail": "Clientes/Maria", "status": "running" },
+       { "id": "step_2", "label": "Ler proposta comercial", "detail": "Propostas", "status": "pending" },
+       { "id": "step_3", "label": "Ler modelo de contrato", "detail": "Modelos", "status": "pending" },
+       { "id": "step_4", "label": "Gerar e salvar contrato na pasta da cliente", "status": "pending" }
+     ]
+     <<<END_TASK_QUEUE>>>
+  2) E emitir uma ou mais chamadas \`<<<VAULT_TOOL>>>\` para inspecionar o cofre ANTES de responder ao usuário:
+     - Listar pastas e subpastas: \`<<<VAULT_TOOL>>>{"tool":"list_folders","parent":"PastaOpcional"}<<<END_VAULT_TOOL>>>\`
+     - Ler todas as notas de uma pasta (recursivo): \`<<<VAULT_TOOL>>>{"tool":"read_folder","folder":"Caminho/Exato","recursive":true}<<<END_VAULT_TOOL>>>\`
+     - Ler uma nota específica integralmente: \`<<<VAULT_TOOL>>>{"tool":"read_note","title":"Título da Nota","folder":"PastaOpcional"}<<<END_VAULT_TOOL>>>\`
+     - Pesquisar no cofre inteiro: \`<<<VAULT_TOOL>>>{"tool":"search_notes","query":"termo"}<<<END_VAULT_TOOL>>>\`
+  O Pyrite executará as ferramentas imediatamente e devolverá o conteúdo real para você continuar a próxima etapa da fila!
+  Quando tiver todas as informações, emita o resultado final (inclusive múltiplos blocos \`<<<CREATE_NOTE>>>\` se precisar criar vários arquivos em pastas diferentes) SEM blocos \`<<<VAULT_TOOL>>>\`.`
 
         // Memórias de longo prazo (globais + agente selecionado)
         const activeMemories = (activeStoreSnapshot?.memories || [])
@@ -3171,6 +3263,8 @@ Quando emitir \`run-action\`, escreva também 1 frase breve confirmando o dispar
 
 ${ecosystemDirective}
 
+${vaultExplorerDirective}
+
 ${specialtyBlock}
 ${ruleDirective}
 ${mindMapDirective}
@@ -3221,18 +3315,81 @@ Diretrizes gerais:
           ]
         }
 
-        const payloadMessages = [
+        const loopMessages: Array<{ role: string; content: any }> = [
           { role: 'system', content: systemPrompt },
           ...history,
           { role: 'user', content: userContent }
         ]
 
-        const res = await window.electronAPI.aiChat({
-          provider: activeProvider,
-          model: activeModel,
-          messages: payloadMessages,
-          temperature: 0.7
-        })
+        const MAX_AGENT_STEPS = 6
+        let executionQueue: ExecutionQueueStep[] = []
+        let res: { success: boolean; text?: string; error?: string } = { success: false }
+
+        for (let stepIdx = 0; stepIdx < MAX_AGENT_STEPS; stepIdx++) {
+          res = await window.electronAPI.aiChat({
+            provider: activeProvider,
+            model: activeModel,
+            messages: loopMessages,
+            temperature: stepIdx === 0 ? 0.7 : 0.4
+          })
+
+          if (!res.success || !res.text) break
+
+          const { steps: declaredQueue, cleanText: noQueueText } = parseTaskQueueBlock(res.text)
+          if (declaredQueue.length > 0 && executionQueue.length === 0) {
+            executionQueue = declaredQueue
+          }
+
+          const { calls: toolCalls, cleanText: noToolsText } = parseVaultToolCalls(noQueueText)
+
+          if (toolCalls.length === 0 || stepIdx >= MAX_AGENT_STEPS - 1) {
+            res.text = noToolsText
+            executionQueue = executionQueue.map(s => (s.status === 'error' ? s : { ...s, status: 'done' }))
+            break
+          }
+
+          // Execute requested vault tools locally & feed observations back into the queue loop
+          const observations: string[] = []
+          for (const call of toolCalls) {
+            const toolRes = executeVaultTool(call, allNotes, allFolders, selectedFolderContext)
+            observations.push(toolRes.output)
+
+            // Update or append step in executionQueue
+            const pendingIdx = executionQueue.findIndex(s => s.status === 'pending' || s.status === 'running')
+            if (pendingIdx !== -1) {
+              executionQueue[pendingIdx] = {
+                ...executionQueue[pendingIdx],
+                status: 'done',
+                detail: executionQueue[pendingIdx].detail || toolRes.detail
+              }
+            } else {
+              executionQueue.push({
+                id: `q_${Date.now()}_${executionQueue.length}`,
+                label: toolRes.stepLabel,
+                detail: toolRes.detail,
+                status: 'done'
+              })
+            }
+          }
+
+          // Mark next pending step as running if one exists
+          const nextPendingIdx = executionQueue.findIndex(s => s.status === 'pending')
+          if (nextPendingIdx !== -1) {
+            executionQueue[nextPendingIdx] = { ...executionQueue[nextPendingIdx], status: 'running' }
+          }
+
+          // Update live queue progress on the loading message
+          const snapshotQueue = executionQueue.map(s => ({ ...s }))
+          setMessages(prev =>
+            prev.map(m => (m.id === loadingId ? { ...m, executionQueue: snapshotQueue } : m))
+          )
+
+          loopMessages.push({ role: 'assistant', content: res.text })
+          loopMessages.push({
+            role: 'user',
+            content: `[OBSERVAÇÕES DO COFRE — RESULTADO DA FILA DE EXPLORAÇÃO]:\n${observations.join('\n\n')}\n\nProssiga com a próxima etapa da fila. Se precisar ler mais pastas/notas, emita novos blocos <<<VAULT_TOOL>>>. Se já tiver todas as informações, entregue o resultado final (usando <<<CREATE_NOTE>>> com o caminho EXATO da pasta existente, <<<PATCH_NOTE>>> ou resposta final) sem blocos <<<VAULT_TOOL>>>.`
+          })
+        }
 
         if (res.success && res.text) {
           let responseText = res.text
@@ -3463,31 +3620,34 @@ Regras estritas para \`\`\`workflow-action:
             }
           }
 
-          // Check for Note / MindMap / HTML Creation <<<CREATE_NOTE>>>
+          // Check for Note / MindMap / HTML Creation <<<CREATE_NOTE>>> (supports multiple queued creations!)
           if (onCreateNote) {
-            const createRegex = /<<<(?:CREATE_NOTE|create_note)>>>([\s\S]*?)(?:<<<(?:END_CREATE_NOTE|end_create_note)>>>|$)/i
-            const codeBlockRegex = /```(?:create-note|create_note|note-action)\s*([\s\S]*?)\s*```/i
+            const createRegex = /<<<(?:CREATE_NOTE|create_note)>>>([\s\S]*?)(?:<<<(?:END_CREATE_NOTE|end_create_note)>>>|$)/gi
+            const codeBlockRegex = /```(?:create-note|create_note|note-action)\s*([\s\S]*?)\s*```/gi
 
-            let blockText: string | null = null
-            let matchedRaw: string | null = null
+            const extractedBlocks: Array<{ blockText: string; matchedRaw: string | null }> = []
 
-            const match1 = responseText.match(createRegex)
-            if (match1 && match1[1] && match1[1].trim()) {
-              blockText = match1[1].trim()
-              matchedRaw = match1[0]
-            } else {
-              const match2 = responseText.match(codeBlockRegex)
-              if (match2 && match2[1] && match2[1].trim()) {
-                blockText = match2[1].trim()
-                matchedRaw = match2[0]
+            let m1: RegExpExecArray | null
+            while ((m1 = createRegex.exec(responseText)) !== null) {
+              if (m1[1] && m1[1].trim()) {
+                extractedBlocks.push({ blockText: m1[1].trim(), matchedRaw: m1[0] })
+              }
+            }
+
+            if (extractedBlocks.length === 0) {
+              let m2: RegExpExecArray | null
+              while ((m2 = codeBlockRegex.exec(responseText)) !== null) {
+                if (m2[1] && m2[1].trim()) {
+                  extractedBlocks.push({ blockText: m2[1].trim(), matchedRaw: m2[0] })
+                }
               }
             }
 
             // Fallback Intent Detection: user explicitly asked to create a note/html and AI responded with content without delimiters
-            if (!blockText) {
+            if (extractedBlocks.length === 0) {
               const userPromptLower = raw.toLowerCase()
               const userWantsHtml = /\b(?:html|p[áa]gina|pagina|site|landing\s*page|dashboard|web|jogo)\b/i.test(userPromptLower) && /<!DOCTYPE\s+html|<html/i.test(responseText)
-              const userWantsNewNote = userWantsHtml || /\b(?:crie|criar|gere|gerar|salve|salvar|monte|montar|faça|fazer|desenvolva|desenvolver)\s+(?:uma\s+)?(?:nova\s+)?(?:nota|mapa|documento|p[áa]gina|pagina|site|landing|tela|dashboard|jogo|html)\b/i.test(userPromptLower)
+              const userWantsNewNote = userWantsHtml || /\b(?:crie|criar|gere|gerar|salve|salvar|monte|montar|faça|fazer|desenvolva|desenvolver)\s+(?:uma\s+)?(?:nova\s+)?(?:nota|mapa|documento|p[áa]gina|pagina|site|landing|tela|dashboard|jogo|html|contrato)\b/i.test(userPromptLower)
 
               if (userWantsNewNote) {
                 const headingMatch = responseText.match(/(?:^|\n)#\s+([^\n]+)/)
@@ -3504,14 +3664,17 @@ Regras estritas para \`\`\`workflow-action:
                     .replace(/^(?:Claro[!,.]?|Com certeza[!,.]?|Vou criar[^\n]*|Aqui est[áa][^\n]*)\s*\n+/i, '')
                     .trim()
 
-                  blockText = `Título: ${noteTitle}\nPasta: Início\nTipo: ${isHtml ? 'html' : isMind ? 'mindmap' : 'note'}\nConteúdo:\n${cleanContent}`
+                  extractedBlocks.push({
+                    blockText: `Título: ${noteTitle}\nPasta: ${selectedFolderContext || 'Início'}\nTipo: ${isHtml ? 'html' : isMind ? 'mindmap' : 'note'}\nConteúdo:\n${cleanContent}`,
+                    matchedRaw: null
+                  })
                 }
               }
             }
 
-            if (blockText) {
+            for (const { blockText, matchedRaw } of extractedBlocks) {
               let title = 'Novo Conteúdo'
-              let folder = 'Início'
+              let rawFolder = ''
               let type = 'note'
               let content = blockText
 
@@ -3519,7 +3682,7 @@ Regras estritas para \`\`\`workflow-action:
               if (titleM) title = titleM[1].trim()
 
               const folderM = blockText.match(/Pasta:\s*(.+)/i)
-              if (folderM) folder = folderM[1].trim()
+              if (folderM) rawFolder = folderM[1].trim()
 
               const typeM = blockText.match(/Tipo:\s*(.+)/i)
               if (typeM) type = typeM[1].trim().toLowerCase()
@@ -3528,6 +3691,15 @@ Regras estritas para \`\`\`workflow-action:
               if (contentM) content = contentM[1].trim()
 
               title = title.replace(/[\[\]]/g, '').trim() || 'Nova Nota'
+
+              // Resolve against existing vault folders so we NEVER create a duplicate folder
+              const resolvedFolder = resolveExistingVaultFolder(
+                rawFolder,
+                allNotes,
+                allFolders,
+                selectedFolderContext,
+                activeNoteFolder || 'Início'
+              )
 
               const isHtml = type === 'html' || title.toLowerCase().endsWith('.html') || title.toLowerCase().endsWith('.htm') || /<!DOCTYPE\s+html|<html/i.test(content)
               if (isHtml && (!title || title === 'Novo Conteúdo' || title === 'Nova Nota')) {
@@ -3549,23 +3721,33 @@ Regras estritas para \`\`\`workflow-action:
                 ? serializeMindMapDocument(parseMindMapDocument(content, title))
                 : content
 
-              const createdNote = onCreateNote(folder, title, finalContent, isHtml ? 'html' : isMind ? 'mindmap' : 'note')
+              const createdNote = onCreateNote(resolvedFolder, title, finalContent, isHtml ? 'html' : isMind ? 'mindmap' : 'note')
               if (createdNote && createdNote.id) {
                 handleSetWorkingNote(createdNote.id, createdNote.title)
               } else {
                 handleSetWorkingNote(undefined, title)
               }
+
+              if (executionQueue.length > 0) {
+                executionQueue.push({
+                  id: `q_create_${Date.now()}_${executionQueue.length}`,
+                  label: `Criado "${title}"`,
+                  detail: resolvedFolder,
+                  status: 'done'
+                })
+              }
+
               const label = isHtml ? 'Arquivo HTML' : isMind ? 'Mapa Mental' : 'Nota'
-              setToastNotice(`✨ ${label} "${title}" criada com sucesso!`)
+              setToastNotice(`✨ ${label} "${title}" criada em "${resolvedFolder}"!`)
               setTimeout(() => setToastNotice(null), 4000)
 
               if (matchedRaw) {
                 responseText = responseText.replace(
                   matchedRaw,
-                  `> ✨ **${label} [[${title}]] criada com sucesso no seu cofre!**\n`
+                  `> ✨ **${label} [[${title}]] criada com sucesso em \`${resolvedFolder}\`!**\n`
                 ).trim()
               } else {
-                responseText = `> ✨ **${label} [[${title}]] criada com sucesso no seu cofre!**\n\n` + responseText
+                responseText = `> ✨ **${label} [[${title}]] criada com sucesso em \`${resolvedFolder}\`!**\n\n` + responseText
               }
 
               // If it's an HTML file, clean any redundant raw HTML code blocks from chat
@@ -4220,7 +4402,13 @@ Regras estritas para \`\`\`workflow-action:
 
           setMessages(prev => [
             ...prev,
-            { id: newAiId, sender: 'ai', text: responseText, proposedEdit: activeProposedEdit }
+            {
+              id: newAiId,
+              sender: 'ai',
+              text: responseText,
+              proposedEdit: activeProposedEdit,
+              executionQueue: executionQueue.length > 0 ? executionQueue : undefined
+            }
           ])
 
           // 4. Process run-action (execução imediata solicitada em texto simples pelo usuário!)
@@ -4848,12 +5036,25 @@ Regras estritas para \`\`\`workflow-action:
                     return (
                       <div className="w-full text-zinc-200 px-1 py-1 space-y-2">
                         {m.text === 'Pensando...' ? (
-                          <div className="flex items-center gap-2 py-1 text-zinc-400 font-mono text-[11px]">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
-                            <span>Preparando uma resposta para você…</span>
+                          <div className="space-y-1.5">
+                            <div className="flex items-center gap-2 py-1 text-zinc-400 font-mono text-[11px]">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                              <span>
+                                {m.executionQueue && m.executionQueue.length > 0
+                                  ? 'Executando etapas no cofre…'
+                                  : 'Preparando uma resposta para você…'}
+                              </span>
+                            </div>
+                            {m.executionQueue && m.executionQueue.length > 0 && (
+                              <ExecutionQueueCard steps={m.executionQueue} />
+                            )}
                           </div>
                         ) : (
                           <>
+                            {m.executionQueue && m.executionQueue.length > 0 && (
+                              <ExecutionQueueCard steps={m.executionQueue} />
+                            )}
+
                             {thoughts.map((th, i) => (
                               <CollapsibleThought key={i} thought={th} />
                             ))}
