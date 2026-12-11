@@ -9,6 +9,7 @@ import { createPortal } from 'react-dom'
 import { EditableTable } from './EditableTable'
 import { EditableCodeBlock } from './EditableCodeBlock'
 import { EditableCallout } from './EditableCallout'
+import { EditableImage } from './EditableImage'
 import { EditorInlineAiModal } from './EditorInlineAiModal'
 import { EditorBlockGutter } from './EditorBlockGutter'
 import { EditorBlockComments } from './EditorBlockComments'
@@ -16,7 +17,7 @@ import { parseCodeInfo, serializeCodeBlock, serializeCallout } from '../utils/ed
 import type { CodeBlockData, CalloutData } from '../utils/editorBlocks'
 import { ensureEditorLandingZones, exitEditorBlock, focusBlankEditorLine, insertEditorBlock } from '../utils/editorSurface'
 import { DEFAULT_TABLE, TABLE_METADATA } from '../utils/markdownTable'
-import { resolveVaultImageSrc, extractRawImageSrc } from '../utils/vaultAssets'
+import { resolveVaultImageSrc, extractRawImageSrc, IMAGE_METADATA, parseImageMetadata, serializeImageMetadata, type ImageMeta } from '../utils/vaultAssets'
 import type { Note } from '../types'
 import {
   Heading1,
@@ -352,14 +353,14 @@ function calloutShell(block: CalloutData): string {
   return `<div class="callout-wrapper my-4" contenteditable="false" data-type="callout" data-callout-type="${escapeHtml(block.type)}" data-callout-title="${encodeURIComponent(block.title)}" data-raw-callout="${encodeURIComponent(block.content)}"><div data-callout-host>Carregando destaque…</div></div>`
 }
 
-function imageShell(rawSrc: string, alt = 'imagem'): string {
+function imageShell(rawSrc: string, alt = 'imagem', meta?: ImageMeta | null): string {
   const safeAlt = escapeHtml(alt || 'imagem')
-  const resolvedSrc = resolveVaultImageSrc(rawSrc)
-  return `<div class="image-wrapper group/img relative my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full" contenteditable="false" data-raw-img="${encodeURIComponent(rawSrc)}" data-img-alt="${safeAlt}"><img src="${escapeHtml(resolvedSrc)}" alt="${safeAlt}" class="rounded-lg max-h-[500px] object-contain w-auto mx-auto block" /><button type="button" class="image-delete-btn absolute top-2.5 right-2.5 opacity-0 group-hover/img:opacity-100 transition-opacity px-2 py-1 rounded-lg bg-zinc-950/85 hover:bg-rose-600 text-zinc-200 hover:text-white border border-zinc-700/80 text-[11px] font-medium cursor-pointer shadow-lg" title="Remover imagem">Remover</button></div>`
+  const metaJson = meta ? encodeURIComponent(JSON.stringify(meta)) : ''
+  return `<div class="image-wrapper my-4" contenteditable="false" data-raw-img="${encodeURIComponent(rawSrc)}" data-img-alt="${safeAlt}" data-img-meta="${metaJson}"><div data-image-host>Carregando imagem…</div></div>`
 }
 
 interface EmbeddedHost {
-  kind: 'table' | 'code' | 'callout'
+  kind: 'table' | 'code' | 'callout' | 'image'
   host: HTMLElement
   wrapper: HTMLElement
   id: string
@@ -469,12 +470,17 @@ function markdownToHtml(md: string, allNotes: Note[], noteTitle?: string): strin
       continue
     }
 
-    // Image line ![alt](url)
+    // Image line ![alt](url) with optional <!-- pyrite-img:{...} --> metadata on next line
     const imgLineMatch = line.trim().match(/^!\[(.*?)\]\((.+)\)$/)
     if (imgLineMatch) {
       const alt = imgLineMatch[1] || 'imagem'
       const src = imgLineMatch[2]
-      htmlParts.push(imageShell(src, alt))
+      let meta: ImageMeta | null = null
+      if (i + 1 < lines.length && IMAGE_METADATA.test(lines[i + 1].trim())) {
+        meta = parseImageMetadata(lines[i + 1])
+        i++
+      }
+      htmlParts.push(imageShell(src, alt, meta))
       i++
       continue
     }
@@ -631,7 +637,17 @@ function domToMarkdown(root: HTMLElement): string {
       const rawAttr = el.getAttribute('data-raw-img') || img?.getAttribute('data-raw-img') || ''
       const src = (rawAttr ? decodeURIComponent(rawAttr) : '') || extractRawImageSrc(img?.getAttribute('src') || '')
       const alt = el.getAttribute('data-img-alt') || img?.getAttribute('alt') || 'imagem'
-      if (src) lines.push(`![${alt}](${src})`)
+      if (src) {
+        lines.push(`![${alt}](${src})`)
+        const rawMeta = el.getAttribute('data-img-meta')
+        if (rawMeta) {
+          try {
+            const parsedMeta = JSON.parse(decodeURIComponent(rawMeta)) as ImageMeta
+            const metaLine = serializeImageMetadata(parsedMeta)
+            if (metaLine) lines.push(metaLine)
+          } catch {}
+        }
+      }
       continue
     }
 
@@ -766,10 +782,16 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
     if (!root) return
     ensureEditorLandingZones(root)
     setBlockHosts(previous => {
-      const next = Array.from(root.querySelectorAll<HTMLElement>('[data-table-host], [data-code-host], [data-callout-host]')).map(host => {
+      const next = Array.from(root.querySelectorAll<HTMLElement>('[data-table-host], [data-code-host], [data-callout-host], [data-image-host]')).map(host => {
         const existing = previous.find(value => value.host === host)
         if (existing) return existing
-        const kind: EmbeddedHost['kind'] = host.hasAttribute('data-code-host') ? 'code' : host.hasAttribute('data-callout-host') ? 'callout' : 'table'
+        const kind: EmbeddedHost['kind'] = host.hasAttribute('data-code-host')
+          ? 'code'
+          : host.hasAttribute('data-callout-host')
+            ? 'callout'
+            : host.hasAttribute('data-image-host')
+              ? 'image'
+              : 'table'
         const wrapper = host.parentElement!
         host.replaceChildren()
         return { host, wrapper, kind, id: crypto.randomUUID() }
@@ -2990,6 +3012,11 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
     wrapper.dataset.calloutTitle = encodeURIComponent(block.title)
     persistContent()
   }
+  const updateImageMeta = (wrapper: HTMLElement, meta: ImageMeta) => {
+    if (!containerRef.current?.contains(wrapper)) return
+    wrapper.dataset.imgMeta = encodeURIComponent(JSON.stringify(meta))
+    persistContent()
+  }
 
   // Handle right-click context menu (e.g. edit wikilink in place)
   const handleEditorContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -3112,7 +3139,9 @@ export const LivePreviewEditor: React.FC<LivePreviewEditorProps> = ({
         ? <EditableTable markdown={decodeURIComponent(block.wrapper.dataset.rawTable || '')} readOnly={!isEditable} renderInline={text => formatInlineHtml(text, allNotes)} onNavigate={onNavigate} allNotes={allNotes} onChange={markdown => updateTable(block.wrapper, markdown)} onDelete={() => deleteBlock(block.wrapper)} onExit={() => exitBlock(block.wrapper)} />
         : block.kind === 'code'
           ? <EditableCodeBlock initial={{ content: decodeURIComponent(block.wrapper.dataset.rawCode || ''), title: decodeURIComponent(block.wrapper.dataset.codeTitle || ''), language: block.wrapper.dataset.codeLang || '' }} readOnly={!isEditable} onChange={data => updateCode(block.wrapper, data)} onDelete={() => deleteBlock(block.wrapper)} onExit={() => exitBlock(block.wrapper)} />
-          : <EditableCallout initial={{ type: block.wrapper.dataset.calloutType || 'NOTE', title: decodeURIComponent(block.wrapper.dataset.calloutTitle || ''), content: decodeURIComponent(block.wrapper.dataset.rawCallout || '') }} readOnly={!isEditable} renderInline={text => formatInlineHtml(text, allNotes)} onChange={data => updateCallout(block.wrapper, data)} onDelete={() => deleteBlock(block.wrapper)} onExit={() => exitBlock(block.wrapper)} />, block.host, block.id))}
+          : block.kind === 'image'
+            ? <EditableImage rawSrc={decodeURIComponent(block.wrapper.dataset.rawImg || '')} alt={block.wrapper.dataset.imgAlt || 'imagem'} initialMeta={(() => { try { return block.wrapper.dataset.imgMeta ? JSON.parse(decodeURIComponent(block.wrapper.dataset.imgMeta)) : undefined } catch { return undefined } })()} readOnly={!isEditable} onChange={meta => updateImageMeta(block.wrapper, meta)} onDelete={() => deleteBlock(block.wrapper)} />
+            : <EditableCallout initial={{ type: block.wrapper.dataset.calloutType || 'NOTE', title: decodeURIComponent(block.wrapper.dataset.calloutTitle || ''), content: decodeURIComponent(block.wrapper.dataset.rawCallout || '') }} readOnly={!isEditable} renderInline={text => formatInlineHtml(text, allNotes)} onChange={data => updateCallout(block.wrapper, data)} onDelete={() => deleteBlock(block.wrapper)} onExit={() => exitBlock(block.wrapper)} />, block.host, block.id))}
 
       {/* AppFlowy-style Block Gutter Handle (Drag handle & Block options menu) */}
       <EditorBlockGutter

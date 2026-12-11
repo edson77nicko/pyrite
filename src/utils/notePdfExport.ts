@@ -1,5 +1,5 @@
 import { parseMarkdownTable, TABLE_METADATA } from './markdownTable'
-import { resolveVaultImageSrc } from './vaultAssets'
+import { resolveVaultImageSrc, IMAGE_METADATA, parseImageMetadata, clampImageWidth } from './vaultAssets'
 
 function escapeHtml(text: string): string {
   return text
@@ -146,14 +146,28 @@ function markdownToPrintableBody(markdown: string): string {
       }
     }
 
-    // Standalone image ![alt](src)
+    // Standalone image ![alt](src) with optional <!-- pyrite-img:{...} --> metadata
     const imgMatch = trimmed.match(/^!\[(.*?)\]\((.+)\)$/)
     if (imgMatch) {
       const alt = imgMatch[1] || 'imagem'
       const resolvedSrc = resolveVaultImageSrc(imgMatch[2])
+      let align: 'left' | 'center' | 'right' = 'center'
+      let width = 100
+      if (i + 1 < lines.length && IMAGE_METADATA.test(lines[i + 1].trim())) {
+        const meta = parseImageMetadata(lines[i + 1])
+        if (meta?.align) align = meta.align
+        if (meta?.width) width = clampImageWidth(meta.width)
+        i++
+      }
       parts.push(
-        `<figure class="img-block"><img src="${escapeHtml(resolvedSrc)}" alt="${escapeHtml(alt)}" /></figure>`
+        `<figure class="img-block" style="text-align:${align};"><img src="${escapeHtml(resolvedSrc)}" alt="${escapeHtml(alt)}" style="width:${width}%;" /></figure>`
       )
+      i++
+      continue
+    }
+
+    // Ignore stray metadata comments
+    if (IMAGE_METADATA.test(trimmed) || TABLE_METADATA.test(trimmed)) {
       i++
       continue
     }
@@ -193,6 +207,12 @@ function markdownToPrintableBody(markdown: string): string {
     // Horizontal rule
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       parts.push('<hr />')
+      i++
+      continue
+    }
+
+    // Ignore empty headings like bare "###"
+    if (/^#{1,6}\s*$/.test(trimmed)) {
       i++
       continue
     }
@@ -254,13 +274,8 @@ function markdownToPrintableBody(markdown: string): string {
 }
 
 export function buildNotePdfHtml(params: { title: string; content: string; folder?: string }): string {
-  const safeTitle = escapeHtml(params.title || 'Sem título')
+  const safeTitle = escapeHtml(params.title || 'Documento')
   const bodyHtml = markdownToPrintableBody(params.content || '')
-  const exportedAt = new Date().toLocaleDateString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  })
 
   return `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -432,8 +447,7 @@ export function buildNotePdfHtml(params: { title: string; content: string; folde
       max-width: 100%;
       max-height: 180mm;
       height: auto;
-      border-radius: 6px;
-      border: 1px solid #e4e4e7;
+      display: inline-block;
     }
     a { color: #2563eb; text-decoration: underline; }
     .wikilink {
@@ -456,10 +470,6 @@ export function buildNotePdfHtml(params: { title: string; content: string; folde
   </style>
 </head>
 <body>
-  <header class="doc-header">
-    <h1 class="doc-title">${safeTitle}</h1>
-    <div class="doc-meta">${params.folder ? `${escapeHtml(params.folder)} &bull; ` : ''}Exportado do Pyrite em ${exportedAt}</div>
-  </header>
   <main>
     ${bodyHtml}
   </main>

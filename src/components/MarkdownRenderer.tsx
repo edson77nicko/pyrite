@@ -10,7 +10,7 @@ import {
   parseHeaderMeta
 } from '../utils/artifactParser'
 import { splitTableRow, TABLE_METADATA } from '../utils/markdownTable'
-import { resolveVaultImageSrc } from '../utils/vaultAssets'
+import { resolveVaultImageSrc, IMAGE_METADATA, parseImageMetadata, clampImageWidth } from '../utils/vaultAssets'
 import { healCorruptedHtml } from './LivePreviewEditor'
 
 interface MarkdownRendererProps {
@@ -575,20 +575,35 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       continue
     }
 
-    // Image line: ![alt](src)
+    // Image line: ![alt](src) with optional <!-- pyrite-img:{...} --> metadata
     const imgMatch = line.trim().match(/^!\[(.*?)\]\((.+)\)$/)
     if (imgMatch) {
       const alt = imgMatch[1] || 'imagem'
       const resolvedSrc = resolveVaultImageSrc(imgMatch[2])
+      let align: 'left' | 'center' | 'right' = 'center'
+      let width = 100
+      if (i + 1 < lines.length && IMAGE_METADATA.test(lines[i + 1].trim())) {
+        const meta = parseImageMetadata(lines[i + 1])
+        if (meta?.align) align = meta.align
+        if (meta?.width) width = clampImageWidth(meta.width)
+        i++
+      }
+      const justifyClass = align === 'left' ? 'justify-start' : align === 'right' ? 'justify-end' : 'justify-center'
       blocks.push(
-        <div key={`img-${i}`} className="my-4 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950/40 p-1 shadow-md inline-block max-w-full">
+        <div key={`img-${i}`} className={`my-4 w-full flex ${justifyClass}`}>
           <img
             src={resolvedSrc}
             alt={alt}
-            className="rounded-lg max-h-[500px] object-contain w-auto mx-auto block"
+            style={{ width: `${width}%` }}
+            className="rounded-lg max-w-full h-auto object-contain block"
           />
         </div>
       )
+      i++
+      continue
+    }
+
+    if (IMAGE_METADATA.test(line.trim())) {
       i++
       continue
     }
