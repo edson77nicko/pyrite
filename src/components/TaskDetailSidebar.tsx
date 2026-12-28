@@ -67,6 +67,7 @@ interface TaskDetailSidebarProps {
   activeBoard?: TaskBoard
   onSelectTaskBoard?: (boardId: string) => void
   onUpdateTask: (updatedTask: TaskItem) => void
+  onUpdateSettings?: (newSettings: TaskSettings) => void
   onDeleteTask: (taskId: string) => void
   onOpenNote: (noteId: string) => void
   onClose: () => void
@@ -81,6 +82,7 @@ export const TaskDetailSidebar: React.FC<TaskDetailSidebarProps> = ({
   activeBoard,
   onSelectTaskBoard,
   onUpdateTask,
+  onUpdateSettings,
   onDeleteTask,
   onOpenNote,
   onClose,
@@ -322,6 +324,18 @@ export const TaskDetailSidebar: React.FC<TaskDetailSidebarProps> = ({
         updatedAt: Date.now()
       })
     }
+    if (onUpdateSettings) {
+      const curBoardLabels = settings.boardLabels?.[boardId] || []
+      if (!curBoardLabels.some(l => l.toLowerCase() === clean.toLowerCase())) {
+        onUpdateSettings({
+          ...settings,
+          boardLabels: {
+            ...(settings.boardLabels || {}),
+            [boardId]: [...curBoardLabels, clean]
+          }
+        })
+      }
+    }
   }
 
   const handleRenameSavedLabel = (oldLabel: string, newLabel: string) => {
@@ -332,6 +346,17 @@ export const TaskDetailSidebar: React.FC<TaskDetailSidebarProps> = ({
         ...task,
         tags: updatedTags,
         updatedAt: Date.now()
+      })
+    }
+    if (onUpdateSettings && settings.boardLabels?.[boardId]) {
+      onUpdateSettings({
+        ...settings,
+        boardLabels: {
+          ...settings.boardLabels,
+          [boardId]: settings.boardLabels[boardId].map(l =>
+            l.toLowerCase() === oldLabel.toLowerCase() ? newLabel : l
+          )
+        }
       })
     }
   }
@@ -355,6 +380,15 @@ export const TaskDetailSidebar: React.FC<TaskDetailSidebarProps> = ({
         ...task,
         tags: task.tags.filter(t => t.toLowerCase() !== labelName.toLowerCase()),
         updatedAt: Date.now()
+      })
+    }
+    if (onUpdateSettings && settings.boardLabels?.[boardId]) {
+      onUpdateSettings({
+        ...settings,
+        boardLabels: {
+          ...settings.boardLabels,
+          [boardId]: settings.boardLabels[boardId].filter(l => l.toLowerCase() !== labelName.toLowerCase())
+        }
       })
     }
   }

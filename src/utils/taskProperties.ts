@@ -255,7 +255,18 @@ export const getLabelColor = (label: string): LabelColorStyle => {
   return LABEL_PALETTES[index]
 }
 
-export const getBoardSavedLabelsKey = (boardId = 'default') => `pyrite_task_board_labels_${boardId}`
+function getActiveVaultLabelScope(): string {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const p = localStorage.getItem('pyrite_electron_vault_path')
+      if (p) return encodeURIComponent(p.toLowerCase().trim()).replace(/%/g, '_')
+    }
+  } catch {}
+  return 'default'
+}
+
+export const getBoardSavedLabelsKey = (boardId = 'default') =>
+  `pyrite_task_board_labels_${getActiveVaultLabelScope()}_${boardId}`
 
 /** Extract all saved labels for a specific project/board */
 export const getSavedLabels = (
@@ -267,7 +278,14 @@ export const getSavedLabels = (
   const tasks = Array.isArray(tasksOrBoardId) ? tasksOrBoardId : undefined
   const targetBoard = typeof tasksOrBoardId === 'string' ? tasksOrBoardId : (maybeBoardId || 'default')
 
-  // From localStorage for this board
+  // From settings boardLabels (persisted inside <vault>/.pyrite/tasks.json)
+  if (settings?.boardLabels && Array.isArray(settings.boardLabels[targetBoard])) {
+    settings.boardLabels[targetBoard].forEach(l => {
+      if (typeof l === 'string' && l.trim()) set.add(l.trim())
+    })
+  }
+
+  // From vault-scoped localStorage for this board
   try {
     const raw = localStorage.getItem(getBoardSavedLabelsKey(targetBoard))
     if (raw) {
@@ -279,13 +297,6 @@ export const getSavedLabels = (
       }
     }
   } catch {}
-
-  // From settings boardLabels
-  if (settings?.boardLabels && Array.isArray(settings.boardLabels[targetBoard])) {
-    settings.boardLabels[targetBoard].forEach(l => {
-      if (typeof l === 'string' && l.trim()) set.add(l.trim())
-    })
-  }
 
   // From existing tasks that belong to this board
   if (tasks && Array.isArray(tasks)) {

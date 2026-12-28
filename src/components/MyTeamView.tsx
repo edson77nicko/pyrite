@@ -15,11 +15,13 @@ import type {
 } from '../types/agents'
 import type { Note, NoteType, TaskItem } from '../types'
 import type { TaskBoard } from '../types/tasks'
+import { getVaultCustomSkills } from '../utils/vaultMetaStorage'
 import {
   ROLE_LABELS,
   computeHashSync,
   executeAgentRun,
   executeWorkflowRun,
+  isActionablePendingApprovalRun,
   type WorkflowCommitNoteFn,
   type WorkflowCommitTasksFn,
   registerWorkflowCommitTasks,
@@ -427,18 +429,17 @@ export const MyTeamView: React.FC<MyTeamViewProps> = ({
   const loadInstalledAiSkills = () => {
     if (typeof window === 'undefined') return
     try {
-      const saved =
-        localStorage.getItem('pyrite_agent_custom_skills_v1') ||
-        localStorage.getItem('pyrita_agent_custom_skills_v1')
-      if (saved) {
-        setInstalledAiSkills(JSON.parse(saved))
-      } else {
-        setInstalledAiSkills([])
-      }
+      setInstalledAiSkills(getVaultCustomSkills())
     } catch {
       setInstalledAiSkills([])
     }
   }
+
+  useEffect(() => {
+    const handleMetaUpdate = () => loadInstalledAiSkills()
+    window.addEventListener('pyrite_vault_meta_updated', handleMetaUpdate)
+    return () => window.removeEventListener('pyrite_vault_meta_updated', handleMetaUpdate)
+  }, [])
 
   const loadAiConfigs = async () => {
     if (typeof window !== 'undefined' && window.electronAPI?.aiGetAllConfigs) {
@@ -641,8 +642,8 @@ export const MyTeamView: React.FC<MyTeamViewProps> = ({
 
   // Execuções em pausa aguardando aprovação humana em fluxo
   const pendingApprovalRuns = useMemo(() => {
-    return store.runs.filter(r => r.status === 'waiting_approval' || (r.workflowId && r.pausedAtWorkflowNodeId))
-  }, [store.runs])
+    return store.runs.filter(r => isActionablePendingApprovalRun(r, store.workflows))
+  }, [store.runs, store.workflows])
 
   // Grava de verdade a nota de entrega do fluxo no cofre (mesmo caminho usado pelas entregas dos agentes)
   const workflowCommitNote: WorkflowCommitNoteFn = async ({ folder, title, content }) => {

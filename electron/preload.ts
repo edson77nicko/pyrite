@@ -16,6 +16,10 @@ const electronAPI = {
   writeCanvas: (vaultPath: string, document: import('../src/utils/canvasBoards').CanvasDocument) => ipcRenderer.invoke('canvas:write', vaultPath, document),
   readAgentsStore: (vaultPath: string) => ipcRenderer.invoke('agents:readStore', vaultPath) as Promise<import('../src/types/agents').MultiAgentStoreState | null>,
   writeAgentsStore: (vaultPath: string, state: import('../src/types/agents').MultiAgentStoreState) => ipcRenderer.invoke('agents:writeStore', vaultPath, state) as Promise<{ success: boolean; revisionHash?: string; updatedAt?: number; error?: string }>,
+  readVaultData: <T = unknown>(vaultPath: string, bucket: 'tasks' | 'ai-chats' | 'comments' | 'history' | 'vault-meta') =>
+    ipcRenderer.invoke('vaultData:read', vaultPath, bucket) as Promise<T | null>,
+  writeVaultData: (vaultPath: string, bucket: 'tasks' | 'ai-chats' | 'comments' | 'history' | 'vault-meta', data: unknown) =>
+    ipcRenderer.invoke('vaultData:write', vaultPath, bucket, data) as Promise<{ success: boolean; updatedAt?: number; error?: string }>,
   managePath: (params: { vaultPath: string; source: string; destination?: string; action: 'copy' | 'move' | 'delete' | 'open' }) => ipcRenderer.invoke('vault:managePath', params),
 
   // Window Controls

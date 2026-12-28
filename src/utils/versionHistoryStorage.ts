@@ -6,6 +6,38 @@ const MAX_VERSIONS_PER_NOTE = 40
 const AUTOSAVE_MIN_INTERVAL_MS = 2 * 60 * 1000 // 2 minutes
 const AUTOSAVE_SIGNIFICANT_DIFF_CHARS = 200
 
+export interface VaultVersionHistoryDocument {
+  version: 1
+  byNote: Record<string, NoteVersionSnapshot[]>
+  updatedAt: number
+}
+
+let activeVaultPath: string | null = null
+let vaultHistoryMap: Record<string, NoteVersionSnapshot[]> = {}
+
+function isElectronDiskAvailable(vaultPath?: string | null): vaultPath is string {
+  return Boolean(
+    vaultPath &&
+    vaultPath !== 'default' &&
+    typeof window !== 'undefined' &&
+    window.electronAPI?.isElectron &&
+    window.electronAPI.readVaultData &&
+    window.electronAPI.writeVaultData
+  )
+}
+
+function persistVaultHistoryToDisk(): void {
+  if (!isElectronDiskAvailable(activeVaultPath)) return
+  const payload: VaultVersionHistoryDocument = {
+    version: 1,
+    byNote: vaultHistoryMap,
+    updatedAt: Date.now()
+  }
+  window.electronAPI!.writeVaultData!(activeVaultPath, 'history', payload).catch(err => {
+    console.warn('[VersionHistoryStorage] Falha ao gravar .pyrite/history.json:', err)
+  })
+}
+
 const countWords = (text: string): number => {
   const trimmed = (text || '').trim()
   if (!trimmed) return 0
@@ -18,8 +50,59 @@ const dispatchHistoryUpdated = (noteId: string) => {
   } catch {}
 }
 
+/**
+ * Hidrata o histórico de versões diretamente de `<cofre>/.pyrite/history.json`.
+ * Garante isolamento entre cofres e migra histórico legado do localStorage na primeira abertura.
+ */
+export async function hydrateVersionHistoryForVault(vaultPath: string | null, noteIds: string[] = []): Promise<void> {
+  if (!isElectronDiskAvailable(vaultPath)) {
+    activeVaultPath = null
+    vaultHistoryMap = {}
+    return
+  }
+
+  activeVaultPath = vaultPath
+  vaultHistoryMap = {}
+
+  try {
+    const diskDoc = await window.electronAPI!.readVaultData!<VaultVersionHistoryDocument>(vaultPath, 'history')
+    if (diskDoc && diskDoc.byNote && typeof diskDoc.byNote === 'object') {
+      vaultHistoryMap = { ...diskDoc.byNote }
+      dispatchHistoryUpdated('')
+      return
+    }
+  } catch (err) {
+    console.warn('[VersionHistoryStorage] Falha ao ler .pyrite/history.json:', err)
+  }
+
+  let migrated = false
+  for (const noteId of noteIds) {
+    if (!noteId) continue
+    try {
+      const raw = localStorage.getItem(`${STORAGE_PREFIX}${noteId}`)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          vaultHistoryMap[noteId] = parsed.slice(0, MAX_VERSIONS_PER_NOTE)
+          migrated = true
+        }
+      }
+    } catch {}
+  }
+
+  if (migrated) {
+    persistVaultHistoryToDisk()
+  }
+
+  dispatchHistoryUpdated('')
+}
+
 export const getNoteVersions = (noteId: string): NoteVersionSnapshot[] => {
   if (!noteId) return []
+  if (activeVaultPath) {
+    const list = vaultHistoryMap[noteId]
+    return Array.isArray(list) ? [...list].sort((a, b) => b.createdAt - a.createdAt) : []
+  }
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${noteId}`)
     if (raw) {
@@ -37,6 +120,16 @@ export const getNoteVersions = (noteId: string): NoteVersionSnapshot[] => {
 const persistNoteVersions = (noteId: string, versions: NoteVersionSnapshot[]): void => {
   if (!noteId) return
   const trimmed = versions.slice(0, MAX_VERSIONS_PER_NOTE)
+  if (activeVaultPath) {
+    if (trimmed.length > 0) {
+      vaultHistoryMap[noteId] = trimmed
+    } else {
+      delete vaultHistoryMap[noteId]
+    }
+    persistVaultHistoryToDisk()
+    dispatchHistoryUpdated(noteId)
+    return
+  }
   try {
     localStorage.setItem(`${STORAGE_PREFIX}${noteId}`, JSON.stringify(trimmed))
     dispatchHistoryUpdated(noteId)
@@ -63,8 +156,6 @@ export const saveNoteVersion = (
 
   // Avoid duplicate consecutive snapshots with identical content (unless manual snapshot with custom label)
   if (existing.length > 0 && existing[0].content === content && source !== 'manual') {
-    // If an AI edit is about to happen and the last snapshot was autosave with same content,
-    // upgrade/record the AI label or return existing snapshot so quick-undo can reference it.
     if (source === 'ai-before-edit' || source === 'ai-before-replace') {
       const updatedTop: NoteVersionSnapshot = {
         ...existing[0],
@@ -134,6 +225,12 @@ export const deleteNoteVersion = (noteId: string, versionId: string): void => {
 
 export const clearNoteVersions = (noteId: string): void => {
   if (!noteId) return
+  if (activeVaultPath) {
+    delete vaultHistoryMap[noteId]
+    persistVaultHistoryToDisk()
+    dispatchHistoryUpdated(noteId)
+    return
+  }
   try {
     localStorage.removeItem(`${STORAGE_PREFIX}${noteId}`)
     dispatchHistoryUpdated(noteId)

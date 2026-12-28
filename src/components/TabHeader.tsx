@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import type { TabItem, EditorDisplayMode, ViewMode } from '../types'
 import type { UpdaterStatusData } from '../types/electron'
 import { renderDynamicIcon } from './IconPickerPopover'
@@ -82,7 +83,9 @@ export const TabHeader: React.FC<TabHeaderProps> = ({
     tab: TabItem
   } | null>(null)
   const [approvalDropdownOpen, setApprovalDropdownOpen] = useState(false)
+  const [approvalDropdownPos, setApprovalDropdownPos] = useState<{ top: number; right: number } | null>(null)
   const approvalRef = useRef<HTMLDivElement>(null)
+  const approvalPortalRef = useRef<HTMLDivElement>(null)
 
   // Close context menu on outside click or Escape
   useEffect(() => {
@@ -99,16 +102,43 @@ export const TabHeader: React.FC<TabHeaderProps> = ({
     }
   }, [contextMenu])
 
-  // Close approval dropdown on outside click
+  // Close approval dropdown on outside click / Escape and keep portal anchored below the badge
   useEffect(() => {
     if (!approvalDropdownOpen) return
+    const updatePosition = () => {
+      const rect = approvalRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const rightOffset = Math.max(12, window.innerWidth - rect.right)
+      setApprovalDropdownPos({
+        top: rect.bottom + 8,
+        right: rightOffset
+      })
+    }
+    updatePosition()
+
     const handleOutsideClick = (e: MouseEvent) => {
-      if (approvalRef.current && !approvalRef.current.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (
+        approvalRef.current &&
+        !approvalRef.current.contains(target) &&
+        (!approvalPortalRef.current || !approvalPortalRef.current.contains(target))
+      ) {
         setApprovalDropdownOpen(false)
       }
     }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setApprovalDropdownOpen(false)
+    }
     window.addEventListener('mousedown', handleOutsideClick)
-    return () => window.removeEventListener('mousedown', handleOutsideClick)
+    window.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideClick)
+      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
   }, [approvalDropdownOpen])
 
   useEffect(() => {
@@ -328,9 +358,16 @@ export const TabHeader: React.FC<TabHeaderProps> = ({
               )}
             </button>
 
-            {approvalDropdownOpen && (
+            {approvalDropdownOpen && approvalDropdownPos && typeof document !== 'undefined' && createPortal(
               <div
-                className="absolute right-0 top-8 z-[200] w-80 bg-[#141418] border border-zinc-700/80 rounded-2xl shadow-2xl p-0 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                ref={approvalPortalRef}
+                style={{
+                  position: 'fixed',
+                  top: approvalDropdownPos.top,
+                  right: approvalDropdownPos.right,
+                  zIndex: 9999
+                }}
+                className="w-80 max-w-[calc(100vw-24px)] bg-[#141418] border border-zinc-700/80 rounded-2xl shadow-2xl p-0 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
                 onMouseDown={e => e.stopPropagation()}
               >
                 <div className="px-3 pt-3 pb-2 border-b border-zinc-800/80">
@@ -374,7 +411,8 @@ export const TabHeader: React.FC<TabHeaderProps> = ({
                     </div>
                   ))}
                 </div>
-              </div>
+              </div>,
+              document.body
             )}
           </div>
         )}

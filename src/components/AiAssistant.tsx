@@ -23,6 +23,7 @@ import {
 } from '../utils/multiAgentEngine'
 import { mindMapToMarkdownOutline, parseMindMapDocument, serializeMindMapDocument, isMindMapContent, cleanNodeTitle } from '../utils/mindMapUtils'
 import { saveNoteVersion, getNoteVersionById } from '../utils/versionHistoryStorage'
+import { getVaultCustomSkills } from '../utils/vaultMetaStorage'
 import {
   buildFolderTreeContextSummary,
   executeVaultTool,
@@ -2060,7 +2061,26 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
   const [completionIndex, setCompletionIndex] = useState(0)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
 
-  // Conversations History State with localStorage persistence per vault
+  const createDefaultConversation = (id = `conv_${Date.now()}`): AgentConversation => ({
+    id,
+    title: 'Conversa Inicial',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    specialtyId: 'architect',
+    ruleMode: 'analyst',
+    messages: [
+      {
+        id: 'm1',
+        sender: 'ai',
+        text: `Olá! Sou o **Agente de IA do Pyrite**.\n\nEstou pronto para analisar sua nota ativa e pastas selecionadas com raciocínio profundo.`
+      }
+    ]
+  })
+
+  // Tracks which vaultPath has finished hydrating from disk so switching vaults never overwrites the new vault with stale state
+  const hydratedChatsVaultRef = useRef<string | null>(null)
+
+  // Conversations History State with vault-local disk persistence (<vault>/.pyrite/ai-chats.json) + localStorage fallback
   const [conversations, setConversations] = useState<AgentConversation[]>(() => {
     try {
       const saved = localStorage.getItem(storageKeyConversations) || localStorage.getItem(legacyStorageKeyConversations) || (vaultKey === 'default' ? (localStorage.getItem('pyrite_ai_conversations_v2') || localStorage.getItem('pyrita_ai_conversations_v2')) : null)
@@ -2069,23 +2089,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
         if (Array.isArray(parsed) && parsed.length > 0) return parsed
       }
     } catch {}
-    return [
-      {
-        id: 'conv_initial',
-        title: 'Conversa Inicial',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        specialtyId: 'architect',
-        ruleMode: 'analyst',
-        messages: [
-          {
-            id: 'm1',
-            sender: 'ai',
-            text: `Olá! Sou o **Agente de IA do Pyrite**.\n\nEstou pronto para analisar sua nota ativa e pastas selecionadas com raciocínio profundo.`
-          }
-        ]
-      }
-    ]
+    return [createDefaultConversation('conv_initial')]
   })
 
   const [activeConversationId, setActiveConversationId] = useState<string>(() => {
@@ -2097,39 +2101,71 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     }
   })
 
-  // Reload conversations when switching vaults
+  // Hydrate conversations from <vault>/.pyrite/ai-chats.json when mounting or switching vaults
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(storageKeyConversations) || localStorage.getItem(legacyStorageKeyConversations) || (vaultKey === 'default' ? (localStorage.getItem('pyrite_ai_conversations_v2') || localStorage.getItem('pyrita_ai_conversations_v2')) : null)
-      if (saved) {
-        const parsed = JSON.parse(saved)
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setConversations(parsed)
-          const savedId = localStorage.getItem(storageKeyActiveConvId) || localStorage.getItem(legacyStorageKeyActiveConvId) || (vaultKey === 'default' ? (localStorage.getItem('pyrite_ai_active_conv_id') || localStorage.getItem('pyrita_ai_active_conv_id')) : null)
-          setActiveConversationId(savedId || parsed[0].id)
-          return
+    let cancelled = false
+    const currentVaultKey = vaultPath || 'default'
+    hydratedChatsVaultRef.current = null
+
+    const loadVaultConversations = async () => {
+      // 1. In Electron, prioritize <vault>/.pyrite/ai-chats.json
+      if (vaultPath && typeof window !== 'undefined' && window.electronAPI?.isElectron && window.electronAPI.readVaultData) {
+        try {
+          const diskDoc = await window.electronAPI.readVaultData<{
+            version?: number
+            activeConversationId?: string
+            conversations?: AgentConversation[]
+          }>(vaultPath, 'ai-chats')
+          if (cancelled) return
+          if (diskDoc && Array.isArray(diskDoc.conversations) && diskDoc.conversations.length > 0) {
+            setConversations(diskDoc.conversations)
+            setActiveConversationId(diskDoc.activeConversationId || diskDoc.conversations[0].id)
+            hydratedChatsVaultRef.current = currentVaultKey
+            return
+          }
+        } catch (err) {
+          console.warn('[AiAssistant] Falha ao ler .pyrite/ai-chats.json:', err)
         }
       }
-    } catch {}
 
-    const fresh: AgentConversation = {
-      id: `conv_${Date.now()}`,
-      title: 'Conversa Inicial',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      specialtyId: 'architect',
-      ruleMode: 'analyst',
-      messages: [
-        {
-          id: 'm1',
-          sender: 'ai',
-          text: `Olá! Sou o **Agente de IA do Pyrite**.\n\nEstou pronto para analisar sua nota ativa e pastas selecionadas com raciocínio profundo.`
+      if (cancelled) return
+
+      // 2. Legacy localStorage migration for this exact vault path
+      try {
+        const saved = localStorage.getItem(storageKeyConversations) || localStorage.getItem(legacyStorageKeyConversations) || (vaultKey === 'default' ? (localStorage.getItem('pyrite_ai_conversations_v2') || localStorage.getItem('pyrita_ai_conversations_v2')) : null)
+        if (saved) {
+          const parsed = JSON.parse(saved)
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const savedId = localStorage.getItem(storageKeyActiveConvId) || localStorage.getItem(legacyStorageKeyActiveConvId) || (vaultKey === 'default' ? (localStorage.getItem('pyrite_ai_active_conv_id') || localStorage.getItem('pyrita_ai_active_conv_id')) : null)
+            const resolvedActiveId = savedId || parsed[0].id
+            setConversations(parsed)
+            setActiveConversationId(resolvedActiveId)
+            hydratedChatsVaultRef.current = currentVaultKey
+            // Migrate legacy chats immediately into <vault>/.pyrite/ai-chats.json
+            if (vaultPath && window.electronAPI?.isElectron && window.electronAPI.writeVaultData) {
+              window.electronAPI.writeVaultData(vaultPath, 'ai-chats', {
+                version: 1,
+                activeConversationId: resolvedActiveId,
+                conversations: parsed,
+                updatedAt: Date.now()
+              }).catch(() => {})
+            }
+            return
+          }
         }
-      ]
+      } catch {}
+
+      const fresh = createDefaultConversation()
+      setConversations([fresh])
+      setActiveConversationId(fresh.id)
+      hydratedChatsVaultRef.current = currentVaultKey
     }
-    setConversations([fresh])
-    setActiveConversationId(fresh.id)
-  }, [storageKeyConversations, legacyStorageKeyConversations, storageKeyActiveConvId, legacyStorageKeyActiveConvId, vaultKey])
+
+    void loadVaultConversations()
+    return () => {
+      cancelled = true
+    }
+  }, [vaultPath, storageKeyConversations, legacyStorageKeyConversations, storageKeyActiveConvId, legacyStorageKeyActiveConvId, vaultKey])
 
   // Synchronize active conversation with messages state
   const activeConversation = useMemo(() => {
@@ -2261,15 +2297,27 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
     })
   }
 
-  // Persist conversations to localStorage
+  // Persist conversations to <vault>/.pyrite/ai-chats.json (and localStorage cache)
   useEffect(() => {
+    const currentVaultKey = vaultPath || 'default'
+    if (hydratedChatsVaultRef.current !== currentVaultKey) return
     try {
       localStorage.setItem(storageKeyConversations, JSON.stringify(conversations))
       localStorage.setItem(storageKeyActiveConvId, activeConversationId)
     } catch (err) {
-      console.error('Failed to save conversations:', err)
+      console.error('Failed to save conversations to localStorage:', err)
     }
-  }, [conversations, activeConversationId, storageKeyConversations, storageKeyActiveConvId])
+    if (vaultPath && typeof window !== 'undefined' && window.electronAPI?.isElectron && window.electronAPI.writeVaultData) {
+      window.electronAPI.writeVaultData(vaultPath, 'ai-chats', {
+        version: 1,
+        activeConversationId,
+        conversations,
+        updatedAt: Date.now()
+      }).catch(err => {
+        console.warn('[AiAssistant] Falha ao gravar .pyrite/ai-chats.json:', err)
+      })
+    }
+  }, [conversations, activeConversationId, vaultPath, storageKeyConversations, storageKeyActiveConvId])
 
   // New Conversation Creator
   const handleStartNewConversation = () => {
@@ -2847,12 +2895,11 @@ ${(effectiveNote.content || '').slice(0, 6000)}
           contextBlock += `\n(Nenhum contexto específico de nota ou pasta ativo no momento. Responda com base no conhecimento geral e visão geral do Vault).\n`
         }
 
-        // Ingest active custom skills from localStorage
+        // Ingest active custom skills from active vault metadata
         let skillsDirectiveBlock = ''
         try {
-          const savedCustomSkills = localStorage.getItem('pyrite_agent_custom_skills_v1') || localStorage.getItem('pyrita_agent_custom_skills_v1')
-          if (savedCustomSkills) {
-            const parsedCustomSkills: any[] = JSON.parse(savedCustomSkills)
+          const parsedCustomSkills: any[] = getVaultCustomSkills()
+          if (parsedCustomSkills.length > 0) {
             const activeCustomSkills = parsedCustomSkills.filter(s => s.enabled)
             if (activeCustomSkills.length > 0) {
               const skillTexts: string[] = []
@@ -4563,19 +4610,16 @@ Regras estritas para \`\`\`workflow-action:
       }
     }
 
-    // Include custom skills
+    // Include custom skills from active vault
     try {
-      const savedCustomSkills = localStorage.getItem('pyrite_agent_custom_skills_v1') || localStorage.getItem('pyrita_agent_custom_skills_v1')
-      if (savedCustomSkills) {
-        const parsed: any[] = JSON.parse(savedCustomSkills)
-        for (const sk of parsed) {
-          if (sk.name.toLowerCase().includes(q) || (sk.description && sk.description.toLowerCase().includes(q))) {
-            list.push({
-              label: `📁 ${sk.name}`,
-              prompt: `Aplicar habilidade "${sk.name}": analise o contexto conforme esta especialidade e seus arquivos.`,
-              category: 'Custom Skill'
-            })
-          }
+      const parsed: any[] = getVaultCustomSkills()
+      for (const sk of parsed) {
+        if (sk.name.toLowerCase().includes(q) || (sk.description && sk.description.toLowerCase().includes(q))) {
+          list.push({
+            label: `📁 ${sk.name}`,
+            prompt: `Aplicar habilidade "${sk.name}": analise o contexto conforme esta especialidade e seus arquivos.`,
+            category: 'Custom Skill'
+          })
         }
       }
     } catch {}

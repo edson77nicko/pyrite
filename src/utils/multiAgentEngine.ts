@@ -24,6 +24,7 @@ import type {
 import type { Note } from '../types'
 import { createEmptyDrawDocument, parseDrawDocument, serializeDrawDocument } from './drawUtils'
 import { parseMindMapDocument, serializeMindMapDocument } from './mindMapUtils'
+import { getVaultCustomSkills } from './vaultMetaStorage'
 
 const MULTIAGENT_STORAGE_KEY = 'pyrite_multiagent_store_v3'
 
@@ -794,7 +795,7 @@ export const INITIAL_AUTOMATIONS: AutomationVersion[] = [
     version: 1,
     name: 'Novo Briefing em Clientes → Rascunho de Proposta',
     description: 'Ao adicionar um briefing estabilizado na pasta Clientes, prepara um rascunho de proposta comercial para revisão.',
-    active: true,
+    active: false,
     triggerKind: 'briefing_added',
     watchFolder: 'Clientes',
     targetKind: 'agent',
@@ -812,14 +813,14 @@ export const INITIAL_AUTOMATIONS: AutomationVersion[] = [
     version: 1,
     name: 'Revisão Semanal de Projetos (Sexta-feira 16h)',
     description: 'Toda sexta-feira analisa tarefas e projetos ativos e destaca bloqueios e próximos passos.',
-    active: true,
+    active: false,
     triggerKind: 'weekly_schedule',
     scheduleConfig: {
       dayOfWeek: 5,
       hour: 16,
       minute: 0,
       timezone: 'America/Sao_Paulo',
-      missedPolicy: 'run_once_on_open'
+      missedPolicy: 'skip'
     },
     targetKind: 'agent',
     agentId: 'agent-team-coordinator',
@@ -837,7 +838,7 @@ export const INITIAL_AUTOMATIONS: AutomationVersion[] = [
     version: 1,
     name: 'Pós-Reunião → Decisões e Tarefas Propostas',
     description: 'Ao concluir uma nota de reunião, extrai decisões e sugere tarefas vinculadas à nota.',
-    active: true,
+    active: false,
     triggerKind: 'meeting_completed',
     watchFolder: 'Clientes',
     targetKind: 'agent',
@@ -1013,6 +1014,79 @@ export function resolveNoteByIdOrFallback(
   return undefined
 }
 
+const LEGACY_DEMO_AUTOMATION_IDS = new Set([
+  'auto-briefing-proposal',
+  'auto-friday-review',
+  'auto-meeting-notes'
+])
+
+/**
+ * Verifica se uma execução realmente está aguardando aprovação humana válida
+ * (descarta vestígios órfãos de fluxos removidos ou rotinas sem entregável pendente).
+ */
+export function isActionablePendingApprovalRun(
+  run: AgentRun,
+  workflows?: WorkflowDefinition[]
+): boolean {
+  const isWaiting = run.status === 'waiting_approval' || Boolean(run.workflowId && run.pausedAtWorkflowNodeId)
+  if (!isWaiting) return false
+
+  if (run.workflowId) {
+    const wf = (workflows || []).find(w => w.id === run.workflowId)
+    if (!wf && !run.workflowSnapshot) return false
+    if (run.pausedAtWorkflowNodeId) {
+      const nodes = (wf || run.workflowSnapshot)?.nodes || []
+      if (!nodes.some(n => n.id === run.pausedAtWorkflowNodeId)) return false
+    }
+    return true
+  }
+
+  return Boolean(run.status === 'waiting_approval' && run.changeSet?.operations && run.changeSet.operations.length > 0)
+}
+
+export function sanitizeLoadedMultiAgentStore(state: MultiAgentStoreState): MultiAgentStoreState {
+  const needsDemoCleanup = !state.sanitizedDemoAutomationsV1
+  const automations = (state.automations?.length ? state.automations : INITIAL_AUTOMATIONS).map(auto => {
+    if (needsDemoCleanup && LEGACY_DEMO_AUTOMATION_IDS.has(auto.id) && auto.active) {
+      return { ...auto, active: false, updatedAt: Date.now() }
+    }
+    return auto
+  })
+
+  const workflowIds = new Set((state.workflows || []).map(w => w.id))
+  const runs = (state.runs || []).map(run => {
+    const isPending = run.status === 'waiting_approval' || Boolean(run.workflowId && run.pausedAtWorkflowNodeId)
+    if (!isPending) return run
+
+    const isLegacyDemoRun =
+      needsDemoCleanup &&
+      Boolean(
+        (run.routineId && LEGACY_DEMO_AUTOMATION_IDS.has(run.routineId)) ||
+        (!run.workflowId && !run.pausedAtWorkflowNodeId && run.agentId === 'agent-team-coordinator')
+      )
+    const isOrphanedWorkflow = Boolean(run.workflowId && !workflowIds.has(run.workflowId))
+    const hasNoPendingWork = !run.workflowId && !run.pausedAtWorkflowNodeId && !(run.changeSet?.operations?.length)
+
+    if (isLegacyDemoRun || isOrphanedWorkflow || hasNoPendingWork) {
+      return {
+        ...run,
+        status: 'interrupted' as const,
+        pausedAtWorkflowNodeId: undefined,
+        error: 'Execução residual limpa automaticamente (sem fluxo ativo correspondente).',
+        updatedAt: Date.now()
+      }
+    }
+    return run
+  })
+
+  return {
+    ...state,
+    automations,
+    runs,
+    sanitizedDemoAutomationsV1: true
+  }
+}
+
 export function getInitialMultiAgentStore(): MultiAgentStoreState {
   return {
     version: 3,
@@ -1027,7 +1101,8 @@ export function getInitialMultiAgentStore(): MultiAgentStoreState {
     mailboxQueue: [],
     agentChats: {},
     memories: [],
-    demoExamplesLoaded: false
+    demoExamplesLoaded: false,
+    sanitizedDemoAutomationsV1: true
   }
 }
 
@@ -1042,7 +1117,7 @@ export function loadMultiAgentStoreSync(vaultKey = 'default'): MultiAgentStoreSt
     if (raw) {
       const parsed = JSON.parse(raw) as MultiAgentStoreState
       if (parsed && Array.isArray(parsed.agents) && parsed.agents.length > 0) {
-        return {
+        const hydrated: MultiAgentStoreState = {
           version: 3,
           agents: parsed.agents,
           agentHistoryVersions: parsed.agentHistoryVersions || [...parsed.agents],
@@ -1065,8 +1140,16 @@ export function loadMultiAgentStoreSync(vaultKey = 'default'): MultiAgentStoreSt
           mailboxQueue: parsed.mailboxQueue || [],
           agentChats: parsed.agentChats || {},
           memories: Array.isArray(parsed.memories) ? parsed.memories : [],
-          demoExamplesLoaded: Boolean(parsed.demoExamplesLoaded)
+          demoExamplesLoaded: Boolean(parsed.demoExamplesLoaded),
+          sanitizedDemoAutomationsV1: parsed.sanitizedDemoAutomationsV1
         }
+        const cleaned = sanitizeLoadedMultiAgentStore(hydrated)
+        if (!parsed.sanitizedDemoAutomationsV1) {
+          try {
+            localStorage.setItem(`${MULTIAGENT_STORAGE_KEY}_${normalizedVaultKey}`, JSON.stringify(cleaned))
+          } catch {}
+        }
+        return cleaned
       }
     }
   } catch (err) {
@@ -2465,11 +2548,8 @@ export function resolveAgentModel(
 export function resolveAgentSkillsDirectives(agent?: AgentProfileVersion): string {
   if (typeof window === 'undefined' || !agent?.skills || agent.skills.length === 0) return ''
   try {
-    const rawSkills =
-      localStorage.getItem('pyrite_agent_custom_skills_v1') ||
-      localStorage.getItem('pyrita_agent_custom_skills_v1')
-    if (!rawSkills) return ''
-    const parsed = JSON.parse(rawSkills) as any[]
+    const parsed = getVaultCustomSkills() as any[]
+    if (!parsed.length) return ''
     const activeSkills = parsed.filter(s => agent.skills!.includes(s.id))
     let directives = ''
     for (const s of activeSkills) {
@@ -3032,9 +3112,8 @@ export async function executeAgentRun(params: {
           let skillDirectives = ''
           if (typeof window !== 'undefined' && agent.skills && agent.skills.length > 0) {
             try {
-              const rawSkills = localStorage.getItem('pyrite_agent_custom_skills_v1') || localStorage.getItem('pyrita_agent_custom_skills_v1')
-              if (rawSkills) {
-                const parsed = JSON.parse(rawSkills) as any[]
+              const parsed = getVaultCustomSkills() as any[]
+              if (parsed.length > 0) {
                 const activeSkills = parsed.filter(s => agent.skills!.includes(s.id))
                 for (const s of activeSkills) {
                   const fileDirectives = s.files?.map((f: any) => `### Skill: ${s.name} (${f.name})\n${f.content}`).join('\n\n') || s.description

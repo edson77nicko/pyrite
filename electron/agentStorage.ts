@@ -69,6 +69,12 @@ async function getAgentsStoreLocation(vaultPath: string, create: boolean): Promi
   return path.join(pyriteDir, 'multiagents.json')
 }
 
+const DEMO_AUTOMATION_IDS = new Set([
+  'auto-briefing-proposal',
+  'auto-friday-review',
+  'auto-meeting-notes'
+])
+
 export async function readMultiAgentStore(vaultPath: string): Promise<MultiAgentStoreState | null> {
   try {
     const file = await getAgentsStoreLocation(vaultPath, false)
@@ -76,7 +82,11 @@ export async function readMultiAgentStore(vaultPath: string): Promise<MultiAgent
     if (!stat.isFile()) return null
     const raw = await fs.readFile(file, 'utf8')
     const parsed = JSON.parse(raw) as MultiAgentStoreState
-    return reconcileInterruptedRunsOnBoot(parsed)
+    const { state, changed } = reconcileInterruptedRunsOnBoot(parsed)
+    if (changed) {
+      writeMultiAgentStore(vaultPath, state).catch(() => {})
+    }
+    return state
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw err
@@ -85,12 +95,27 @@ export async function readMultiAgentStore(vaultPath: string): Promise<MultiAgent
 
 /**
  * Reconciliação de inicialização inspirada no BootRecovery do OpenBot:
- * Execuções deixadas em `running` ou `queued` por fechamento abrupto passam para `interrupted`
- * de forma conservadora (nunca repetindo efeitos colaterais incertos automaticamente).
+ * - Execuções deixadas em `running` passam para `interrupted`.
+ * - Desativa uma única vez rotinas demo legadas que vinham com `active: true` por padrão
+ *   e limpa aprovações pendentes fantasmas/órfãs dessas rotinas ou de fluxos removidos.
  */
-function reconcileInterruptedRunsOnBoot(state: MultiAgentStoreState): MultiAgentStoreState {
-  if (!state || !Array.isArray(state.runs)) return state
+function reconcileInterruptedRunsOnBoot(state: MultiAgentStoreState): { state: MultiAgentStoreState; changed: boolean } {
+  if (!state || !Array.isArray(state.runs)) return { state, changed: false }
   let changed = false
+
+  const needsDemoCleanup = !state.sanitizedDemoAutomationsV1
+  const automations = Array.isArray(state.automations)
+    ? state.automations.map(auto => {
+        if (needsDemoCleanup && DEMO_AUTOMATION_IDS.has(auto.id) && auto.active) {
+          changed = true
+          return { ...auto, active: false, updatedAt: Date.now() }
+        }
+        return auto
+      })
+    : state.automations
+
+  const workflowIds = new Set((state.workflows || []).map(w => w.id))
+
   const runs = state.runs.map(run => {
     if (run.status === 'running') {
       changed = true
@@ -101,6 +126,30 @@ function reconcileInterruptedRunsOnBoot(state: MultiAgentStoreState): MultiAgent
         updatedAt: Date.now()
       }
     }
+
+    const isPendingApproval = run.status === 'waiting_approval' || Boolean(run.workflowId && run.pausedAtWorkflowNodeId)
+    if (isPendingApproval) {
+      const isFromLegacyDemoRoutine =
+        needsDemoCleanup &&
+        Boolean(
+          (run.routineId && DEMO_AUTOMATION_IDS.has(run.routineId)) ||
+          (!run.workflowId && !run.pausedAtWorkflowNodeId && run.agentId === 'agent-team-coordinator')
+        )
+      const isOrphanedWorkflow = Boolean(run.workflowId && !workflowIds.has(run.workflowId))
+      const hasNoPendingWork = !run.workflowId && !run.pausedAtWorkflowNodeId && !(run.changeSet?.operations?.length)
+
+      if (isFromLegacyDemoRoutine || isOrphanedWorkflow || hasNoPendingWork) {
+        changed = true
+        return {
+          ...run,
+          status: 'interrupted' as const,
+          pausedAtWorkflowNodeId: undefined,
+          error: 'Execução residual limpa automaticamente (sem fluxo ativo correspondente).',
+          updatedAt: Date.now()
+        }
+      }
+    }
+
     return run
   })
 
@@ -116,7 +165,16 @@ function reconcileInterruptedRunsOnBoot(state: MultiAgentStoreState): MultiAgent
     return item
   })
 
-  return changed ? { ...state, runs, mailboxQueue } : state
+  if (needsDemoCleanup) {
+    changed = true
+  }
+
+  return {
+    state: changed
+      ? { ...state, runs, automations, mailboxQueue, sanitizedDemoAutomationsV1: true }
+      : state,
+    changed
+  }
 }
 
 export async function writeMultiAgentStore(

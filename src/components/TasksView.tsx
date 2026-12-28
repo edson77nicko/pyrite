@@ -1039,6 +1039,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
         allNotes={allNotes}
         boardName={currentBoard?.name || 'Tarefas'}
         onUpdateTask={onUpdateTask}
+        onUpdateSettings={onUpdateSettings}
         onDeleteTask={onDeleteTask}
         onClose={() => onSelectTask(null)}
         onOpenNote={onOpenNote}
@@ -2639,6 +2640,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
             activeBoard={currentBoard}
             onSelectTaskBoard={onSelectTaskBoard}
             onUpdateTask={onUpdateTask}
+            onUpdateSettings={onUpdateSettings}
             onDeleteTask={onDeleteTask}
             onOpenNote={onOpenNote}
             onClose={() => onSelectTask(null)}

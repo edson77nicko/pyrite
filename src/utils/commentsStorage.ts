@@ -3,9 +3,90 @@ import type { NoteComment } from '../types/comments'
 const STORAGE_PREFIX = 'pyrite_note_comments_'
 const USER_PROFILE_KEY = 'pyrite_user_profile'
 
+export interface VaultCommentsDocument {
+  version: 1
+  byNote: Record<string, NoteComment[]>
+  updatedAt: number
+}
+
 export interface UserProfile {
   name: string
   avatarUrl: string
+}
+
+let activeVaultPath: string | null = null
+let vaultCommentsMap: Record<string, NoteComment[]> = {}
+
+function isElectronDiskAvailable(vaultPath?: string | null): vaultPath is string {
+  return Boolean(
+    vaultPath &&
+    vaultPath !== 'default' &&
+    typeof window !== 'undefined' &&
+    window.electronAPI?.isElectron &&
+    window.electronAPI.readVaultData &&
+    window.electronAPI.writeVaultData
+  )
+}
+
+function persistVaultCommentsToDisk(): void {
+  if (!isElectronDiskAvailable(activeVaultPath)) return
+  const payload: VaultCommentsDocument = {
+    version: 1,
+    byNote: vaultCommentsMap,
+    updatedAt: Date.now()
+  }
+  window.electronAPI!.writeVaultData!(activeVaultPath, 'comments', payload).catch(err => {
+    console.warn('[CommentsStorage] Falha ao gravar .pyrite/comments.json:', err)
+  })
+}
+
+/**
+ * Hidrata os comentários diretamente de `<cofre>/.pyrite/comments.json`.
+ * Garante isolamento total entre cofres e migra comentários legados do localStorage
+ * caso o arquivo no disco ainda não exista.
+ */
+export async function hydrateCommentsForVault(vaultPath: string | null, noteIds: string[] = []): Promise<void> {
+  if (!isElectronDiskAvailable(vaultPath)) {
+    activeVaultPath = null
+    vaultCommentsMap = {}
+    return
+  }
+
+  activeVaultPath = vaultPath
+  vaultCommentsMap = {}
+
+  try {
+    const diskDoc = await window.electronAPI!.readVaultData!<VaultCommentsDocument>(vaultPath, 'comments')
+    if (diskDoc && diskDoc.byNote && typeof diskDoc.byNote === 'object') {
+      vaultCommentsMap = { ...diskDoc.byNote }
+      window.dispatchEvent(new CustomEvent('pyrite_comments_updated', { detail: { noteId: '' } }))
+      return
+    }
+  } catch (err) {
+    console.warn('[CommentsStorage] Falha ao ler .pyrite/comments.json:', err)
+  }
+
+  // Migração legada do localStorage somente para as notas existentes neste cofre
+  let migrated = false
+  for (const noteId of noteIds) {
+    if (!noteId) continue
+    try {
+      const raw = localStorage.getItem(`${STORAGE_PREFIX}${noteId}`)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          vaultCommentsMap[noteId] = parsed
+          migrated = true
+        }
+      }
+    } catch {}
+  }
+
+  if (migrated) {
+    persistVaultCommentsToDisk()
+  }
+
+  window.dispatchEvent(new CustomEvent('pyrite_comments_updated', { detail: { noteId: '' } }))
 }
 
 export const getUserProfile = (): UserProfile => {
@@ -27,6 +108,9 @@ export const setUserProfile = (profile: UserProfile): void => {
 
 export const getNoteComments = (noteId: string): NoteComment[] => {
   if (!noteId) return []
+  if (activeVaultPath) {
+    return Array.isArray(vaultCommentsMap[noteId]) ? vaultCommentsMap[noteId] : []
+  }
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${noteId}`)
     if (raw) {
@@ -40,7 +124,16 @@ export const getNoteComments = (noteId: string): NoteComment[] => {
 export const saveAllNoteComments = (noteId: string, comments: NoteComment[]): void => {
   if (!noteId) return
   try {
-    localStorage.setItem(`${STORAGE_PREFIX}${noteId}`, JSON.stringify(comments))
+    if (activeVaultPath) {
+      if (comments.length > 0) {
+        vaultCommentsMap[noteId] = comments
+      } else {
+        delete vaultCommentsMap[noteId]
+      }
+      persistVaultCommentsToDisk()
+    } else {
+      localStorage.setItem(`${STORAGE_PREFIX}${noteId}`, JSON.stringify(comments))
+    }
     // Trigger window event so all components listening for comments update immediately
     window.dispatchEvent(new CustomEvent('pyrite_comments_updated', { detail: { noteId } }))
   } catch {}

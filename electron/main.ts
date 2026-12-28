@@ -7,6 +7,7 @@ import { autoUpdater } from 'electron-updater'
 import { createVaultLibrary } from './vaultLibrary'
 import { readCanvas, writeCanvas } from './canvasStorage'
 import { readMultiAgentStore, writeMultiAgentStore, resolveConfinedPath, computeContentHash } from './agentStorage'
+import { readVaultData, writeVaultData, type VaultDataBucket } from './vaultDataStorage'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -132,22 +133,83 @@ ipcMain.handle('window:isFullscreen', () => {
 // IPC: Local Vault & File System (Phase 2)
 // Registro de cofres autorizados na sessão para impedir gravação/exclusão fora do cofre autorizado (P0)
 const authorizedVaults = new Set<string>()
+let authorizedVaultsHydrated = false
 
-function registerAuthorizedVault(vaultPath?: string | null) {
+function getAuthorizedVaultsFilePath(): string {
+  return path.join(app.getPath('userData'), 'authorized-vaults.json')
+}
+
+function persistAuthorizedVaults() {
+  try {
+    const filePath = getAuthorizedVaultsFilePath()
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const temp = `${filePath}.tmp`
+    fs.writeFileSync(temp, JSON.stringify({ vaults: Array.from(authorizedVaults) }, null, 2), 'utf-8')
+    fs.renameSync(temp, filePath)
+  } catch {
+    // Ignore persistence errors
+  }
+}
+
+function registerAuthorizedVault(vaultPath?: string | null, persist = true) {
   if (!vaultPath || !path.isAbsolute(vaultPath)) return
+  let normalized: string
   try {
     const resolved = fs.existsSync(vaultPath) ? fs.realpathSync(vaultPath) : path.resolve(vaultPath)
-    authorizedVaults.add(resolved.toLowerCase())
+    normalized = resolved.toLowerCase()
   } catch {
-    authorizedVaults.add(path.resolve(vaultPath).toLowerCase())
+    normalized = path.resolve(vaultPath).toLowerCase()
   }
+  const hadBefore = authorizedVaults.has(normalized)
+  authorizedVaults.add(normalized)
+  if (persist && !hadBefore) {
+    persistAuthorizedVaults()
+  }
+}
+
+function getLocalDefaultVaultsRoot(): string {
+  // Usa a pasta pessoal (home) em vez de Documents para evitar que o OneDrive
+  // redirecione novos cofres para dentro de OneDrive\Documentos no Windows.
+  return path.join(app.getPath('home'), 'Pyrite', 'Cofres')
 }
 
 function hydrateKnownAuthorizedVaults() {
   try {
+    // 1. Cofres previamente autorizados pelo usuário nesta máquina
+    const persistedPath = getAuthorizedVaultsFilePath()
+    if (fs.existsSync(persistedPath)) {
+      const parsed = JSON.parse(fs.readFileSync(persistedPath, 'utf-8'))
+      if (Array.isArray(parsed?.vaults)) {
+        for (const v of parsed.vaults) {
+          if (typeof v === 'string' && path.isAbsolute(v) && fs.existsSync(v)) {
+            registerAuthorizedVault(v, false)
+          }
+        }
+      }
+    }
+
+    const localDefaultRoot = getLocalDefaultVaultsRoot()
+    const localDefaultVault = path.join(localDefaultRoot, 'Pyrite Vault')
+    if (fs.existsSync(localDefaultVault)) registerAuthorizedVault(localDefaultVault, false)
+
+    // Compatibilidade com cofres legados já existentes em Documentos (ex.: OneDrive)
     const docs = app.getPath('documents')
-    const defaultVault = path.join(docs, 'Pyrite Vault')
-    if (fs.existsSync(defaultVault)) registerAuthorizedVault(defaultVault)
+    const legacyDefaultVault = path.join(docs, 'Pyrite Vault')
+    if (fs.existsSync(legacyDefaultVault)) registerAuthorizedVault(legacyDefaultVault, false)
+
+    // 2. Pasta raiz configurada na biblioteca de cofres
+    const librarySettingsPath = path.join(app.getPath('userData'), 'vault-library.json')
+    if (fs.existsSync(librarySettingsPath)) {
+      const libCfg = JSON.parse(fs.readFileSync(librarySettingsPath, 'utf-8'))
+      if (typeof libCfg?.rootPath === 'string' && fs.existsSync(libCfg.rootPath)) {
+        const entries = fs.readdirSync(libCfg.rootPath, { withFileTypes: true })
+        for (const entry of entries) {
+          if (entry.isDirectory() && !entry.name.startsWith('.')) {
+            registerAuthorizedVault(path.join(libCfg.rootPath, entry.name), false)
+          }
+        }
+      }
+    }
 
     const appData = process.env.APPDATA || path.join(app.getPath('home'), 'AppData', 'Roaming')
     const obsidianConfigPath = path.join(appData, 'obsidian', 'obsidian.json')
@@ -155,10 +217,11 @@ function hydrateKnownAuthorizedVaults() {
       const config = JSON.parse(fs.readFileSync(obsidianConfigPath, 'utf-8'))
       if (config.vaults && typeof config.vaults === 'object') {
         for (const v of Object.values<any>(config.vaults)) {
-          if (v?.path && fs.existsSync(v.path)) registerAuthorizedVault(v.path)
+          if (v?.path && fs.existsSync(v.path)) registerAuthorizedVault(v.path, false)
         }
       }
     }
+    authorizedVaultsHydrated = true
   } catch {
     // Ignore errors during hydration
   }
@@ -172,13 +235,15 @@ function assertAuthorizedVault(vaultPath?: string | null): string {
   if (!authorizedVaults.has(realOrResolved)) {
     hydrateKnownAuthorizedVaults()
     const docs = app.getPath('documents')
-    const defaultVault = path.resolve(path.join(docs, 'Pyrite Vault')).toLowerCase()
+    const localDefaultRoot = getLocalDefaultVaultsRoot()
+    const legacyDefaultVault = path.resolve(path.join(docs, 'Pyrite Vault')).toLowerCase()
     const managedRoots = [
+      path.resolve(localDefaultRoot).toLowerCase(),
       path.resolve(path.join(docs, 'Pyrite', 'Cofres')).toLowerCase(),
       path.resolve(path.join(docs, 'Pyrita', 'Cofres')).toLowerCase()
     ]
     const isDirectChildOfManagedRoot = managedRoots.some(root => path.dirname(realOrResolved) === root)
-    if (realOrResolved === defaultVault || isDirectChildOfManagedRoot) {
+    if (realOrResolved === legacyDefaultVault || isDirectChildOfManagedRoot) {
       authorizedVaults.add(realOrResolved)
     } else if (!authorizedVaults.has(realOrResolved)) {
       throw new Error('Cofre não autorizado nesta sessão.')
@@ -188,8 +253,7 @@ function assertAuthorizedVault(vaultPath?: string | null): string {
 }
 
 ipcMain.handle('vault:getDefaultPath', () => {
-  const docs = app.getPath('documents')
-  const defaultPath = path.join(docs, 'Pyrite Vault')
+  const defaultPath = path.join(getLocalDefaultVaultsRoot(), 'Pyrite Vault')
   if (!fs.existsSync(defaultPath)) {
     fs.mkdirSync(defaultPath, { recursive: true })
   }
@@ -239,10 +303,18 @@ ipcMain.handle('canvas:write', async (_event, vaultPath: string, document) => {
   catch (error) { return { success: false, error: error instanceof Error ? error.message : String(error) } }
 })
 
-const defaultDocumentsDir = app.getPath('documents')
-const pyritaCofres = path.join(defaultDocumentsDir, 'Pyrita', 'Cofres')
-const pyriteCofres = path.join(defaultDocumentsDir, 'Pyrite', 'Cofres')
-const defaultVaultsRoot = fs.existsSync(pyritaCofres) && !fs.existsSync(pyriteCofres) ? pyritaCofres : pyriteCofres
+ipcMain.handle('vaultData:read', (_event, vaultPath: string, bucket: VaultDataBucket) => {
+  return readVaultData(assertAuthorizedVault(vaultPath), bucket)
+})
+ipcMain.handle('vaultData:write', async (_event, vaultPath: string, bucket: VaultDataBucket, data: unknown) => {
+  try {
+    return await writeVaultData(assertAuthorizedVault(vaultPath), bucket, data)
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
+  }
+})
+
+const defaultVaultsRoot = getLocalDefaultVaultsRoot()
 
 const vaultLibrary = createVaultLibrary({ settingsPath: path.join(app.getPath('userData'), 'vault-library.json'), defaultRootPath: defaultVaultsRoot })
 ipcMain.handle('vault:getSettings', () => vaultLibrary.getSettings())
@@ -251,7 +323,13 @@ ipcMain.handle('vault:setRoot', async (_event, rootPath: string) => {
   catch (error) { return { success: false, error: error instanceof Error ? error.message : String(error) } }
 })
 ipcMain.handle('vault:duplicate', async (_event, { sourcePath, vaultName }: { sourcePath: string; vaultName: string }) => {
-  try { return { success: true, ...await vaultLibrary.duplicateVault(sourcePath, vaultName) } }
+  try {
+    const duplicated = await vaultLibrary.duplicateVault(sourcePath, vaultName)
+    if (duplicated.vaultPath) {
+      registerAuthorizedVault(duplicated.vaultPath)
+    }
+    return { success: true, ...duplicated }
+  }
   catch (error) { return { success: false, error: error instanceof Error ? error.message : String(error) } }
 })
 
@@ -314,8 +392,8 @@ ipcMain.handle('vault:getKnownVaults', async () => {
 ipcMain.handle('vault:createVault', async (_event, { parentPath, vaultName }: { parentPath: string; vaultName: string }) => {
   try {
     const created = await vaultLibrary.createVault(parentPath, vaultName)
-    if (created.vault?.path) {
-      registerAuthorizedVault(created.vault.path)
+    if (created.vaultPath) {
+      registerAuthorizedVault(created.vaultPath)
     }
     return { success: true, ...created }
   } catch (err: any) {

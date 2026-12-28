@@ -603,4 +603,5 @@ export interface MultiAgentStoreState {
   agentChats?: Record<string, AgentChatMessage[]>
   memories?: AgentMemoryItem[]
   demoExamplesLoaded?: boolean
+  sanitizedDemoAutomationsV1?: boolean
 }

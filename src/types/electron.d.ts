@@ -12,6 +12,8 @@ export interface ElectronAPI {
   writeCanvas: (vaultPath: string, document: import('../utils/canvasBoards').CanvasDocument) => Promise<{ success: boolean; error?: string }>
   readAgentsStore?: (vaultPath: string) => Promise<import('./agents').MultiAgentStoreState | null>
   writeAgentsStore?: (vaultPath: string, state: import('./agents').MultiAgentStoreState) => Promise<{ success: boolean; revisionHash?: string; updatedAt?: number; error?: string }>
+  readVaultData?: <T = unknown>(vaultPath: string, bucket: 'tasks' | 'ai-chats' | 'comments' | 'history' | 'vault-meta') => Promise<T | null>
+  writeVaultData?: (vaultPath: string, bucket: 'tasks' | 'ai-chats' | 'comments' | 'history' | 'vault-meta', data: unknown) => Promise<{ success: boolean; updatedAt?: number; error?: string }>
   managePath: (params: { vaultPath: string; source: string; destination?: string; action: 'copy' | 'move' | 'delete' | 'open' }) => Promise<{ success: boolean; error?: string }>
   isElectron: boolean
   platform?: string

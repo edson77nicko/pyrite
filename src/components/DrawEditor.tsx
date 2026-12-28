@@ -15,7 +15,7 @@ import {
   drawRoundedOrthogonalPath,
   drawArrowhead
 } from '../utils/drawUtils'
-import { loadTasks, saveTasks, loadTaskSettings, DEFAULT_BOARDS } from '../utils/taskStorage'
+import { loadTasks, saveTasks, loadTaskSettings, hydrateTasksForVault, DEFAULT_BOARDS } from '../utils/taskStorage'
 import { CustomColorPickerPopover } from './CustomColorPickerPopover'
 import {
   MousePointer,
@@ -447,6 +447,18 @@ export const DrawEditor: React.FC<DrawEditorProps> = ({
 
   // Refresh tasks from storage
   const handleReloadTasks = () => {
+    if (effectiveVaultKey && effectiveVaultKey !== 'default' && window.electronAPI?.isElectron) {
+      hydrateTasksForVault(effectiveVaultKey)
+        .then(({ tasks: loadedTasks, settings: loadedSettings }) => {
+          setTasks(loadedTasks)
+          setTaskSettings(loadedSettings)
+        })
+        .catch(() => {
+          setTasks(loadTasks(effectiveVaultKey))
+          setTaskSettings(loadTaskSettings(effectiveVaultKey))
+        })
+      return
+    }
     setTasks(loadTasks(effectiveVaultKey))
     setTaskSettings(loadTaskSettings(effectiveVaultKey))
   }

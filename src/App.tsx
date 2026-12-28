@@ -12,9 +12,11 @@ import {
 } from './utils/vault'
 import { createEmptyDrawDocument, isDrawContent, serializeDrawDocument } from './utils/drawUtils'
 import { createEmptyMindMapDocument, isMindMapContent, parseMindMapDocument, serializeMindMapDocument } from './utils/mindMapUtils'
-import { loadTasks, saveTasks, loadTaskSettings, saveTaskSettings, DEFAULT_BOARDS, DEFAULT_TASK_SETTINGS } from './utils/taskStorage'
-import { loadMultiAgentStoreSync, saveMultiAgentStore, evaluateAutomationsBackground, registerWorkflowCommitNote, registerWorkflowCommitTasks, resumeWorkflowRun } from './utils/multiAgentEngine'
-import { maybeAutoSaveNoteVersion, saveNoteVersion } from './utils/versionHistoryStorage'
+import { loadTasks, saveTasks, loadTaskSettings, saveTaskSettings, hydrateTasksForVault, DEFAULT_BOARDS, DEFAULT_TASK_SETTINGS } from './utils/taskStorage'
+import { loadMultiAgentStoreSync, saveMultiAgentStore, sanitizeLoadedMultiAgentStore, isActionablePendingApprovalRun, evaluateAutomationsBackground, registerWorkflowCommitNote, registerWorkflowCommitTasks, resumeWorkflowRun } from './utils/multiAgentEngine'
+import { hydrateCommentsForVault } from './utils/commentsStorage'
+import { maybeAutoSaveNoteVersion, saveNoteVersion, hydrateVersionHistoryForVault } from './utils/versionHistoryStorage'
+import { hydrateVaultMetaForVault, saveVaultFavorites } from './utils/vaultMetaStorage'
 import { exportNoteAsPdf } from './utils/notePdfExport'
 import { Ribbon } from './components/Ribbon'
 import { TabHeader } from './components/TabHeader'
@@ -57,21 +59,41 @@ export const App: React.FC = () => {
   const [vaultPath, setVaultPath] = useState<string | null>(() => {
     return typeof localStorage !== 'undefined' ? localStorage.getItem('pyrite_electron_vault_path') : null
   })
+  const vaultPathRef = useRef<string | null>(vaultPath)
+  vaultPathRef.current = vaultPath
+  const vaultLoadGenerationRef = useRef(0)
 
   const handleRefreshVault = async (targetPath?: string, keepSelection = true) => {
     if (typeof window === 'undefined' || !window.electronAPI?.isElectron) return
     const api = window.electronAPI
-    const currentPath = targetPath || vaultPath || localStorage.getItem('pyrite_electron_vault_path')
+    const currentPath = targetPath || vaultPathRef.current || localStorage.getItem('pyrite_electron_vault_path')
     if (!currentPath) return
+    const loadGen = ++vaultLoadGenerationRef.current
 
     try {
       const [files, diskFolders] = await Promise.all([
         api.readVault(currentPath),
         api.readFolders ? api.readFolders(currentPath) : Promise.resolve<string[]>([])
       ])
+      if (loadGen !== vaultLoadGenerationRef.current) return
 
       const safeFiles = files || []
       const diskFolderList = diskFolders || []
+      const deterministicIds = safeFiles.map(f => computeDeterministicNoteId(f.folder, f.title))
+      const legacyFavoriteIds = notesRef.current
+        .filter(n => n.isFavorite && deterministicIds.includes(n.id))
+        .map(n => n.id)
+
+      const [vaultMeta, hydratedTasks, diskAgentStore] = await Promise.all([
+        hydrateVaultMetaForVault(currentPath, legacyFavoriteIds),
+        hydrateTasksForVault(currentPath),
+        api.readAgentsStore ? api.readAgentsStore(currentPath).catch(() => null) : Promise.resolve(null),
+        hydrateCommentsForVault(currentPath, deterministicIds),
+        hydrateVersionHistoryForVault(currentPath, deterministicIds)
+      ])
+      if (loadGen !== vaultLoadGenerationRef.current) return
+
+      const favoriteSet = new Set(vaultMeta.favorites || [])
 
       setNotes(prevNotes => {
         const normalizeKey = (p?: string) => (p || '').replace(/\\/g, '/').toLowerCase().trim()
@@ -91,8 +113,9 @@ export const App: React.FC = () => {
           const rel = normalizeKey(`${f.folder || 'Início'}/${f.title}`)
           const detId = computeDeterministicNoteId(f.folder, f.title)
           const existing = (normP ? byPath.get(normP) : null) || byRel.get(rel) || byId.get(detId)
+          const resolvedId = existing ? existing.id : detId
           return {
-            id: existing ? existing.id : detId,
+            id: resolvedId,
             title: f.title,
             folder: f.folder,
             content: f.content,
@@ -107,7 +130,7 @@ export const App: React.FC = () => {
               : 'note',
             createdAt: f.createdAt,
             updatedAt: f.updatedAt,
-            isFavorite: existing?.isFavorite
+            isFavorite: favoriteSet.has(resolvedId) || favoriteSet.has(detId)
           }
         })
 
@@ -137,12 +160,11 @@ export const App: React.FC = () => {
         return loadedNotes
       })
 
-      setTasks(loadTasks(currentPath))
-      setTaskSettings(loadTaskSettings(currentPath))
+      setTasks(hydratedTasks.tasks)
+      setTaskSettings(hydratedTasks.settings)
       if (api.readAgentsStore) {
-        const diskStore = await api.readAgentsStore(currentPath)
-        if (diskStore && diskStore.agents?.length) {
-          setAgentStore(diskStore)
+        if (diskAgentStore && diskAgentStore.agents?.length) {
+          setAgentStore(sanitizeLoadedMultiAgentStore(diskAgentStore))
         } else {
           setAgentStore(loadMultiAgentStoreSync(currentPath))
         }
@@ -164,6 +186,7 @@ export const App: React.FC = () => {
           currentPath = await api.getDefaultPath()
           localStorage.setItem('pyrite_electron_vault_path', currentPath)
         }
+        vaultPathRef.current = currentPath
         setVaultPath(currentPath)
         await handleRefreshVault(currentPath, false)
       } catch (err) {
@@ -1148,6 +1171,8 @@ export const App: React.FC = () => {
     const updated = notes.map(n => n.id === noteId ? { ...n, isFavorite: !n.isFavorite } : n)
     setNotes(updated)
     saveNotes(updated)
+    const favIds = updated.filter(n => n.isFavorite).map(n => n.id)
+    saveVaultFavorites(vaultPath, favIds)
   }
 
   const handleCreateFolder = async (fullFolderPath: string) => {
@@ -1512,41 +1537,65 @@ export const App: React.FC = () => {
 
   // Switch to an existing or newly created vault by absolute path
   const handleSwitchVault = async (targetPath: string) => {
+    const loadGen = ++vaultLoadGenerationRef.current
     try {
+      localStorage.setItem('pyrite_electron_vault_path', targetPath)
+      vaultPathRef.current = targetPath
+      setVaultPath(targetPath)
+      setActiveBoardId('default')
+      setSelectedTaskId(null)
+
       if (window.electronAPI?.isElectron) {
+        const api = window.electronAPI
         const [files, diskFolders] = await Promise.all([
-          window.electronAPI.readVault(targetPath),
-          window.electronAPI.readFolders ? window.electronAPI.readFolders(targetPath) : Promise.resolve<string[]>([])
+          api.readVault(targetPath),
+          api.readFolders ? api.readFolders(targetPath) : Promise.resolve<string[]>([])
         ])
+        if (loadGen !== vaultLoadGenerationRef.current) return
+
         const safeFiles = files || []
         const diskFolderList = diskFolders || []
         const noteFolders = safeFiles.map(f => f.folder).filter(Boolean)
         const combinedFolders = Array.from(new Set([...diskFolderList, ...noteFolders]))
+        const deterministicIds = safeFiles.map(f => computeDeterministicNoteId(f.folder, f.title))
+
+        const [vaultMeta, hydratedTasks, diskAgentStore] = await Promise.all([
+          hydrateVaultMetaForVault(targetPath),
+          hydrateTasksForVault(targetPath),
+          api.readAgentsStore ? api.readAgentsStore(targetPath).catch(() => null) : Promise.resolve(null),
+          hydrateCommentsForVault(targetPath, deterministicIds),
+          hydrateVersionHistoryForVault(targetPath, deterministicIds)
+        ])
+        if (loadGen !== vaultLoadGenerationRef.current) return
+
+        const favoriteSet = new Set(vaultMeta.favorites || [])
 
         if (safeFiles.length > 0) {
-          const loadedNotes: Note[] = safeFiles.map((f, i) => ({
-            id: `note_disk_${i}_${Date.now()}`,
-            title: f.title,
-            folder: f.folder,
-            content: f.content,
-            filePath: f.filePath,
-            tags: extractTags(f.content),
-            type: (isMindMapContent(f.content) || f.filePath?.endsWith('.mindmap.json') || f.filePath?.endsWith('.mindmap.md'))
-              ? 'mindmap'
-              : (isDrawContent(f.content) || f.filePath?.endsWith('.draw.json') || f.filePath?.endsWith('.draw.md'))
-              ? 'draw'
-              : (f.filePath?.endsWith('.html') || f.filePath?.endsWith('.htm'))
-              ? 'html'
-              : 'note',
-            createdAt: f.createdAt,
-            updatedAt: f.updatedAt
-          }))
+          const loadedNotes: Note[] = safeFiles.map((f) => {
+            const detId = computeDeterministicNoteId(f.folder, f.title)
+            return {
+              id: detId,
+              title: f.title,
+              folder: f.folder,
+              content: f.content,
+              filePath: f.filePath,
+              tags: extractTags(f.content),
+              type: (isMindMapContent(f.content) || f.filePath?.endsWith('.mindmap.json') || f.filePath?.endsWith('.mindmap.md'))
+                ? 'mindmap'
+                : (isDrawContent(f.content) || f.filePath?.endsWith('.draw.json') || f.filePath?.endsWith('.draw.md'))
+                ? 'draw'
+                : (f.filePath?.endsWith('.html') || f.filePath?.endsWith('.htm'))
+                ? 'html'
+                : 'note',
+              createdAt: f.createdAt,
+              updatedAt: f.updatedAt,
+              isFavorite: favoriteSet.has(detId)
+            }
+          })
           setNotes(loadedNotes)
           setFolders(combinedFolders)
           saveNotes(loadedNotes)
           saveFolders(combinedFolders)
-          setTasks(loadTasks(targetPath))
-          setTaskSettings(loadTaskSettings(targetPath))
           if (loadedNotes[0]) {
             setCurrentNoteId(loadedNotes[0].id)
             setTabs([{ id: `tab_${loadedNotes[0].id}`, noteId: loadedNotes[0].id, title: loadedNotes[0].title, type: loadedNotes[0].type }])
@@ -1561,11 +1610,20 @@ export const App: React.FC = () => {
           setTabs([])
           setActiveTabId('')
         }
+
+        setTasks(hydratedTasks.tasks)
+        setTaskSettings(hydratedTasks.settings)
+        if (api.readAgentsStore) {
+          if (diskAgentStore && diskAgentStore.agents?.length) {
+            setAgentStore(sanitizeLoadedMultiAgentStore(diskAgentStore))
+          } else {
+            setAgentStore(loadMultiAgentStoreSync(targetPath))
+          }
+        }
+      } else {
+        setTasks(loadTasks(targetPath))
+        setTaskSettings(loadTaskSettings(targetPath))
       }
-      localStorage.setItem('pyrite_electron_vault_path', targetPath)
-      setVaultPath(targetPath)
-      setTasks(loadTasks(targetPath))
-      setTaskSettings(loadTaskSettings(targetPath))
       setCurrentView('editor')
     } catch (err) {
       console.error('Error switching vault in Electron:', err)
@@ -1813,7 +1871,7 @@ export const App: React.FC = () => {
   // Pending workflow approvals for the global TabHeader badge
   const pendingApprovalBadges = React.useMemo(() => {
     return agentStore.runs
-      .filter(r => r.status === 'waiting_approval' || (r.workflowId && r.pausedAtWorkflowNodeId))
+      .filter(r => isActionablePendingApprovalRun(r, agentStore.workflows))
       .map(r => {
         const wf = agentStore.workflows?.find(w => w.id === r.workflowId)
         const pausedNode = wf?.nodes?.find(n => n.id === r.pausedAtWorkflowNodeId)
@@ -1828,7 +1886,20 @@ export const App: React.FC = () => {
   const handleAppApproveWorkflow = async (runId: string) => {
     const pausedRun = agentStore.runs.find(r => r.id === runId)
     if (!pausedRun) return
-    const wf = agentStore.workflows?.find(w => w.id === pausedRun.workflowId) || agentStore.workflows?.[0]
+
+    if (!pausedRun.workflowId || !pausedRun.pausedAtWorkflowNodeId) {
+      await handleUpdateAgentStore({
+        ...agentStore,
+        runs: agentStore.runs.map(r =>
+          r.id === runId
+            ? { ...r, status: 'completed' as const, pausedAtWorkflowNodeId: undefined, completedAt: Date.now(), updatedAt: Date.now() }
+            : r
+        )
+      })
+      return
+    }
+
+    const wf = agentStore.workflows?.find(w => w.id === pausedRun.workflowId) || pausedRun.workflowSnapshot
     if (!wf) return
 
     try {

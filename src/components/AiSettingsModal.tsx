@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { getVaultCustomSkills, saveVaultCustomSkills } from '../utils/vaultMetaStorage'
 import {
   Cpu,
   KeyRound,
@@ -236,16 +237,15 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     }
   }
 
-  // Tab 3: Custom Skills State with localStorage persistence
-  const [customSkills, setCustomSkills] = useState<CustomAgentSkill[]>(() => {
-    try {
-      const saved = localStorage.getItem('pyrite_agent_custom_skills_v1') || localStorage.getItem('pyrita_agent_custom_skills_v1')
-      if (saved) {
-        return JSON.parse(saved)
-      }
-    } catch {}
-    return []
-  })
+  // Tab 3: Custom Skills State persisted inside active vault (.pyrite/vault-meta.json)
+  const [customSkills, setCustomSkills] = useState<CustomAgentSkill[]>(() => getVaultCustomSkills())
+
+  useEffect(() => {
+    const syncSkills = () => setCustomSkills(getVaultCustomSkills())
+    syncSkills()
+    window.addEventListener('pyrite_vault_meta_updated', syncSkills)
+    return () => window.removeEventListener('pyrite_vault_meta_updated', syncSkills)
+  }, [isOpen])
 
   const [isImporting, setIsImporting] = useState(false)
   const [reloadingSkillId, setReloadingSkillId] = useState<string | null>(null)
@@ -420,9 +420,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const saveCustomSkills = (newSkills: CustomAgentSkill[]) => {
     setCustomSkills(newSkills)
     try {
-      localStorage.setItem('pyrite_agent_custom_skills_v1', JSON.stringify(newSkills))
+      saveVaultCustomSkills(newSkills)
     } catch (err) {
-      console.error('Failed to save custom skills to localStorage', err)
+      console.error('Failed to save custom skills to vault metadata', err)
     }
   }
 
